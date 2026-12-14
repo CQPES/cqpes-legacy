@@ -44,7 +44,23 @@ def fuzzy_choice(choices):
     return wrapper
 
 
+def _line_buffer_stdout() -> None:
+    """Flush stdout per line, so a redirected run is watchable.
+
+    When stdout is a file (``cqpes train cfg.json > log 2>&1 &``) CPython
+    switches to 8 KiB block buffering: the banner and the first epochs sit in
+    the buffer while the process looks alive but silent.  Line buffering makes
+    every ``print`` reach the log as it happens; on a terminal nothing changes.
+    """
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError, OSError):
+        pass
+
+
 def main() -> None:
+    _line_buffer_stdout()
+
     current_version = get_version()
 
     parser = argparse.ArgumentParser(
