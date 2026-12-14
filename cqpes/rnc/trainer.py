@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import asdict, dataclass, field
 from math import factorial
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -667,6 +668,41 @@ class SessionResult:
     checkpoints: Tuple[str, ...] = ()
 
 
+def _format_epoch_line(
+    logs: EpochLogs,
+    epochs: int,
+    val: Optional[float],
+    improved: bool,
+    seconds: float,
+    stop: Optional[str],
+) -> str:
+    """One stdout line per epoch (the v2 ``verbose=2`` line, restored).
+
+    ``*`` marks a new best checkpoint -- the same condition that writes one.
+    """
+    parts = [
+        f"  [{'EPOCH':^10}] {logs.epoch:>5d}/{epochs}",
+        f"loss={logs.loss:.4e}",
+    ]
+
+    if val is not None:
+        parts.append(f"val={val:.4e}")
+
+    parts += [
+        f"trials={logs.trials}",
+        f"damp={logs.damping_factor:.1e}",
+        f"t={seconds:.2f}s",
+    ]
+
+    if improved:
+        parts.append("*")
+
+    if stop is not None:
+        parts.append(f"stop={stop}")
+
+    return "  ".join(parts)
+
+
 class TrainingSession:
     """Drive the epoch loop and maintain the on-disk workspace contract.
 
@@ -700,6 +736,7 @@ class TrainingSession:
         e_unit: Optional[float] = None,
         train_config: Optional[Any] = None,
         save_checkpoints: bool = True,
+        progress: bool = True,
         ckpt_prefix: str = "model",
         freeze: Optional[np.ndarray] = None,
     ) -> None:
@@ -708,6 +745,7 @@ class TrainingSession:
         self.workdir = None if workdir is None else os.path.abspath(workdir)
         self.epochs = int(epochs)
         self.patience = int(patience)
+        self.progress = bool(progress)
         self.e_unit = e_unit
         self.save_checkpoints = bool(save_checkpoints)
         self.ckpt_prefix = ckpt_prefix
@@ -820,7 +858,9 @@ class TrainingSession:
 
         try:
             for _ in range(self.epochs):
+                t_start = time.perf_counter()
                 state, epoch_logs = self.trainer.epoch(state)
+                epoch_seconds = time.perf_counter() - t_start
                 logs.append(epoch_logs)
 
                 record: Dict[str, float] = dict(epoch_logs.as_dict())
@@ -845,7 +885,9 @@ class TrainingSession:
                     log_file.write(json.dumps({"epoch": epoch_logs.epoch, **record}) + "\n")
                     log_file.flush()
 
-                if value < best_value:
+                improved = value < best_value
+
+                if improved:
                     best_value = float(value)
                     best_flat = state.flat
                     best_epoch = epoch_logs.epoch
@@ -864,6 +906,19 @@ class TrainingSession:
                         checkpoints.append(path)
                 else:
                     since_best += 1
+
+                if self.progress:
+                    print(
+                        _format_epoch_line(
+                            epoch_logs,
+                            epochs=self.epochs,
+                            val=None if self.valid_idx is None else value,
+                            improved=improved,
+                            seconds=epoch_seconds,
+                            stop=epoch_logs.stop,
+                        ),
+                        flush=True,
+                    )
 
                 if epoch_logs.stop is not None:
                     stopped = epoch_logs.stop
