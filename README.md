@@ -369,7 +369,7 @@ The high-level data set is prepared like any other data set, but it **must use t
 (cqpes-env)$ cqpes prepare config/prepare_high.json --jaxpip MOL_basis.json.gz
 ```
 
-Point `transfer.json` at the parent workspace (or at its `export/` directory) and at the prepared high-level data:
+Point `transfer.json` at the parent workspace and at the prepared high-level data:
 
 ```json
 {
@@ -430,7 +430,9 @@ Notes:
 
 - `unfreeze_last: 1` trains only the output layer (e.g. 71 parameters for a 44-70-70-1 network); `2` also unfreezes the last hidden layer and usually needs more high-level points.
 - The high-level set must be large enough for the number of unfrozen parameters and must cover the variability of the correction. Check the held-out split with `cqpes test` before production use.
-- Parent weights are loaded from `ckpt/*.h5`, `cpp_header/*.inc`, `export/model.h5` or `export/*.eqx` (in that order), so a workspace whose raw data directory was deleted can still be used as a parent.
+- The parent must be a cqpes workspace (`train.json`, `alpha.npy` and `ref_energy.npy` are required). An `export/` directory on its own is *not* a parent: it carries neither the architecture nor the scaling.
+- Parent **weights** come from `ckpt/*.h5`, else `cpp_header/*.inc`, else `export/model.h5`, else `export/*.eqx` (first source that is present wins; `transfer.init_from` picks one explicitly).
+- The parent **scaling** comes from `p_min/p_max/V_min/V_max.npy`, else `cpp_header/{pavg,pdel}.inc` (`min = pavg - pdel`, the same numbers), else the `scaler` of an exported `.eqx`. A workspace that exported a C++ header but never wrote a checkpoint is therefore still a valid parent.
 - Because the parent scaling is reused, do not re-scale or re-normalize the high-level data.
 
 ### Step 5. Model Evaluation

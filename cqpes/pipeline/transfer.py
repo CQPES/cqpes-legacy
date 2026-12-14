@@ -78,11 +78,6 @@ def _find_basis_file(root: str) -> Optional[str]:
     return _find_file(root, ["*.json.gz", "*.so"])
 
 
-def _find_export_dir(root: str) -> Optional[str]:
-    export = os.path.join(root, "export")
-    return export if os.path.isdir(export) else None
-
-
 def _read_inc(path: str) -> np.ndarray:
     """Read a C++ header ``*.inc`` array (comma/newline separated floats)."""
     vals: List[float] = []
@@ -100,16 +95,97 @@ def _read_cpp_header_scaling(
     """Parent scaling from a C++ header export.
 
     ``pavg.inc``/``pdel.inc`` store ``[p1 .. pN, V]`` (no leading constant
-    column), whereas the prepared dataset stores ``[1, p1 .. pN]`` plus
-    separate ``V_min``/``V_max`` arrays.
+    column), i.e. the same numbers as ``p_min/p_max/V_min/V_max.npy``:
+    ``min = pavg - pdel``, ``max = pavg + pdel``.
     """
     pavg = _read_inc(os.path.join(header_dir, "pavg.inc"))
     pdel = _read_inc(os.path.join(header_dir, "pdel.inc"))
+
     p_min = np.concatenate([[1.0], pavg[:-1] - pdel[:-1]])
     p_max = np.concatenate([[1.0], pavg[:-1] + pdel[:-1]])
-    V_min = float(pavg[-1] - pdel[-1])
-    V_max = float(pavg[-1] + pdel[-1])
-    return p_min, p_max, V_min, V_max
+
+    return p_min, p_max, float(pavg[-1] - pdel[-1]), float(pavg[-1] + pdel[-1])
+
+
+def _read_eqx_scaling(
+    eqx_path: str,
+    basis: str,
+    alpha: float,
+    network: NetworkConfig,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Parent scaling carried by an exported JaxPIP model (last resort).
+
+    The JaxPIP scaler stores ``[p1 .. pN]`` *without* the leading constant
+    column that the prepared dataset and ``cpp_header`` paths carry, so it is
+    prepended here to keep every source in the same layout.
+    """
+    model = _load_eqx_model(eqx_path, basis, alpha, network)
+
+    return (
+        np.concatenate([[1.0], np.asarray(model.scaler.p_min, dtype=np.float64)]),
+        np.concatenate([[1.0], np.asarray(model.scaler.p_max, dtype=np.float64)]),
+        float(np.asarray(model.scaler.V_min)),
+        float(np.asarray(model.scaler.V_max)),
+    )
+
+
+def _load_parent_scaling(
+    parent: str,
+    basis: Optional[str],
+    alpha: float,
+    network: NetworkConfig,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Scaling of the parent network, in preference order.
+
+    1. ``p_min/p_max/V_min/V_max.npy`` -- what every workspace writes, and the
+       only copy that survives an ``export``-only workspace.
+    2. ``cpp_header/{pavg,pdel}.inc`` -- the exact same numbers, encoded for the
+       C++ engine (``min = pavg - pdel``); a workspace that exported a header
+       but never trained a checkpoint is still usable.
+    3. the ``scaler`` inside ``export/*.eqx`` -- fallback of the fallback.
+    """
+    npy = {
+        name: os.path.join(parent, name)
+        for name in ("p_min.npy", "p_max.npy", "V_min.npy", "V_max.npy")
+    }
+
+    if all(os.path.exists(path) for path in npy.values()):
+        print(f"  [{'PARENT':^10}] scaling from p_min/p_max/V_min/V_max.npy")
+
+        return (
+            np.asarray(np.load(npy["p_min.npy"]), dtype=np.float64),
+            np.asarray(np.load(npy["p_max.npy"]), dtype=np.float64),
+            float(np.load(npy["V_min.npy"])),
+            float(np.load(npy["V_max.npy"])),
+        )
+
+    header_dirs = [
+        d
+        for d in (
+            os.path.join(parent, "cpp_header"),
+            parent,
+            os.path.join(parent, "export", "cpp_header"),
+        )
+        if os.path.exists(os.path.join(d, "pavg.inc"))
+    ]
+
+    if header_dirs:
+        print(f"  [{'PARENT':^10}] scaling from cpp_header: {header_dirs[0]}")
+
+        return _read_cpp_header_scaling(header_dirs[0])
+
+    eqx_path = _find_eqx_path(parent)
+
+    if eqx_path is not None and basis is not None:
+        print(f"  [{'PARENT':^10}] scaling from exported model: {eqx_path}")
+
+        return _read_eqx_scaling(eqx_path, basis, alpha, network)
+
+    raise RuntimeError(
+        f"Cannot determine the scaling of parent '{parent}'.  Expected "
+        "p_min/p_max/V_min/V_max.npy, a cpp_header with pavg.inc/pdel.inc, or "
+        "an exported .eqx model (the latter also needs the PIP basis)."
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -145,129 +221,86 @@ class _ParentModel:
         self.train_json = train_json
 
 
+#: Always written by ``prepare``/``train``/``transfer``; the scaling arrays are
+#: resolved separately because ``cpp_header`` encodes the same numbers.
+_REQUIRED_PARENT_FILES = (
+    "train.json",
+    "alpha.npy",
+    "ref_energy.npy",
+)
+
+
 def _load_parent_model(
     parent: str,
     transfer_basis: Optional[str] = None,
 ) -> _ParentModel:
+    """Load the parent **workspace**.
+
+    The contract is strict on purpose: a parent is what ``cqpes prepare`` +
+    ``cqpes train``/``cqpes transfer`` wrote, i.e. ``train.json`` (network),
+    ``p_min/p_max/V_min/V_max`` (scaling), ``alpha.npy``, ``ref_energy.npy``
+    and a PIP basis.  An ``export/`` directory or a hand-assembled folder is
+    rejected with a message that names what is missing -- its scaling is not
+    guessed from another file format.
+    """
     if not os.path.isdir(parent):
         raise FileNotFoundError(f"Parent path '{parent}' is not a directory.")
 
-    train_json_path = os.path.join(parent, "train.json")
-    train_json = _read_json(train_json_path) if os.path.exists(train_json_path) else None
+    missing = [
+        name
+        for name in _REQUIRED_PARENT_FILES
+        if not os.path.exists(os.path.join(parent, name))
+    ]
 
-    export_dir = _find_export_dir(parent)
-    model_info: Dict[str, Any] = {}
-    for candidate in [
-        os.path.join(export_dir or "", "model_info.json"),
-        os.path.join(parent, "model_info.json"),
-    ]:
-        if os.path.exists(candidate):
-            model_info = _read_json(candidate)
-            break
-
-    # ---- network architecture
-    network: Optional[NetworkConfig] = None
-    if train_json and train_json.get("network"):
-        network = NetworkConfig(
-            **_filter_kwargs(NetworkConfig, train_json["network"])
-        )
-    elif model_info.get("hidden_layers"):
-        network = NetworkConfig(
-            layers=[int(x) for x in model_info["hidden_layers"]],
-            activation=model_info.get("activation", "tanh"),
-        )
-    if network is None:
+    if missing:
         raise RuntimeError(
-            f"Cannot determine the parent network architecture from '{parent}'. "
-            "Expected train.json['network'] or export/model_info.json."
+            f"Parent '{parent}' is not a cqpes workspace: missing "
+            f"{', '.join(missing)}.  Pass the directory written by 'cqpes "
+            "train' or 'cqpes transfer' (it carries train.json plus the "
+            "p_min/p_max/V_min/V_max/alpha/ref_energy arrays); an 'export/' "
+            "directory is not a workspace."
         )
+
+    train_json = _read_json(os.path.join(parent, "train.json"))
+    net_raw = train_json.get("network")
+
+    if not isinstance(net_raw, dict) or not net_raw:
+        raise RuntimeError(
+            f"Parent '{parent}' carries no network architecture "
+            f"(train.json['network'] is {net_raw!r})."
+        )
+
+    network = NetworkConfig(**_filter_kwargs(NetworkConfig, net_raw))
 
     basis = transfer_basis or _find_basis_file(parent)
-    alpha_file = os.path.join(parent, "alpha.npy")
-    alpha = (
-        float(np.load(alpha_file))
-        if os.path.exists(alpha_file)
-        else float(model_info.get("alpha", 2.1))
-    )
+    alpha = float(np.load(os.path.join(parent, "alpha.npy")))
 
-    # ---- scaling
-    #   workspace arrays: p_min/p_max = [1, p1..pN], V_min/V_max separate
-    #   cpp header:       pavg/pdel   = [p1..pN, V]
-    #   eqx scaler:       p_min/p_max = [p1..pN], V_min/V_max separate
-    pmin_path = os.path.join(parent, "p_min.npy")
-    pmax_path = os.path.join(parent, "p_max.npy")
-    Vmin_path = os.path.join(parent, "V_min.npy")
-    Vmax_path = os.path.join(parent, "V_max.npy")
-    p_min: Optional[np.ndarray] = None
-    p_max: Optional[np.ndarray] = None
-    V_min: Optional[float] = None
-    V_max: Optional[float] = None
+    p_min, p_max, V_min, V_max = _load_parent_scaling(parent, basis, alpha, network)
 
-    if os.path.exists(pmin_path) and os.path.exists(pmax_path):
-        p_min = np.load(pmin_path)
-        p_max = np.load(pmax_path)
+    ref_energy = float(np.load(os.path.join(parent, "ref_energy.npy")))
 
-    if os.path.exists(Vmin_path) and os.path.exists(Vmax_path):
-        V_min = float(np.load(Vmin_path))
-        V_max = float(np.load(Vmax_path))
-
-    if p_min is None or p_max is None or V_min is None or V_max is None:
-        header_dirs = [
-            d
-            for d in [
-                os.path.join(parent, "cpp_header"),
-                parent,
-                os.path.join(export_dir or "", "cpp_header"),
-            ]
-            if os.path.isdir(d) and os.path.exists(os.path.join(d, "pavg.inc"))
-        ]
-        if header_dirs:
-            hdr_pmin, hdr_pmax, hdr_Vmin, hdr_Vmax = _read_cpp_header_scaling(
-                header_dirs[0]
-            )
-            if p_min is None or p_max is None:
-                p_min, p_max = hdr_pmin, hdr_pmax
-            if V_min is None or V_max is None:
-                V_min, V_max = hdr_Vmin, hdr_Vmax
-
-    # last resort: the exported Equinox model carries its own scaler
-    if p_min is None or p_max is None or V_min is None or V_max is None:
-        eqx_path = _find_eqx_path(parent)
-        if eqx_path is None or basis is None:
-            raise RuntimeError(
-                f"Cannot determine parent scaling for '{parent}'. "
-                "Need p_min.npy/p_max.npy + V_min.npy/V_max.npy, "
-                "cpp_header/pavg.inc, or an exported JaxPIP model together "
-                "with its basis."
-            )
-        p_min_p, p_max_p, V_min, V_max = _read_eqx_scaling(
-            eqx_path, basis, alpha, network
+    if p_min.ndim != 1 or p_min.shape != p_max.shape:
+        raise ValueError(
+            f"Parent '{parent}': p_min/p_max must be 1-D arrays of equal "
+            f"length, got {p_min.shape} and {p_max.shape}."
         )
-        p_min = np.concatenate([[1.0], p_min_p])
-        p_max = np.concatenate([[1.0], p_max_p])
 
-    p_min = np.asarray(p_min, dtype=np.float64)
-    p_max = np.asarray(p_max, dtype=np.float64)
-    assert V_min is not None and V_max is not None
-
-    ref_file = os.path.join(parent, "ref_energy.npy")
-    ref_energy = (
-        float(np.load(ref_file))
-        if os.path.exists(ref_file)
-        else float(model_info.get("ref_energy", 0.0))
-    )
+    if not V_min < V_max:
+        raise ValueError(
+            f"Parent '{parent}': V_min ({V_min}) must be smaller than V_max "
+            f"({V_max})."
+        )
 
     # ---- parent LM engine settings, kept for reporting only.
-    # run_transfer() no longer inherits them: the TL optimizer must be given
+    # run_transfer() does not inherit them: the TL optimizer must be given
     # explicitly in transfer.json (see the #6 block below).
     lm: Optional[LMConfig] = None
-    if train_json:
-        lm_raw = train_json.get("lm")
+    lm_raw = train_json.get("lm")
 
-        # The parent's `rnc-lm` block is deliberately not parsed: that schema
-        # belongs to the new engine and must not leak into this pipeline.
-        if isinstance(lm_raw, dict) and lm_raw:
-            lm = LMConfig(**_filter_kwargs(LMConfig, lm_raw))
+    # The parent's `rnc-lm` block is deliberately not parsed: that schema
+    # belongs to the new engine and must not leak into this pipeline.
+    if isinstance(lm_raw, dict) and lm_raw:
+        lm = LMConfig(**_filter_kwargs(LMConfig, lm_raw))
 
     return _ParentModel(
         path=parent,
@@ -398,6 +431,58 @@ def _params_from_h5(
     return weights, h5_path
 
 
+def _load_eqx_model(
+    eqx_path: str,
+    basis: str,
+    alpha: float,
+    network: NetworkConfig,
+) -> Any:
+    """Load a JaxPIP ``.eqx`` file.
+
+    ``PolynomialNeuralNetwork.save`` writes a JSON hyper-parameter header
+    followed by ``eqx.tree_serialise_leaves`` output, so the file must be read
+    as a stream: consume the first line, then deserialise the leaves.
+    """
+    from cqpes._env import _setup_jax
+
+    _setup_jax()
+
+    import equinox as eqx
+    import jax
+    from jax import numpy as jnp
+    from jaxpip.descriptor import PolynomialDescriptor
+    from jaxpip.model import PolynomialNeuralNetwork
+
+    with open(eqx_path, "rb") as f:
+        header = json.loads(f.readline().decode("utf-8"))
+        hidden_layers = [int(x) for x in header.get("hidden_layers", network.layers)]
+        activation = header.get("activation", network.activation)
+        eqx_alpha = float(header.get("alpha", alpha))
+        decay_kernel = header.get("decay_kernel", "morse")
+
+        descriptor = PolynomialDescriptor.from_file(
+            basis_file=basis,
+            alpha=eqx_alpha,
+            decay_kernel=decay_kernel,
+            dtype=jnp.float64,
+        )
+        skeleton = PolynomialNeuralNetwork(
+            descriptor=descriptor,
+            hidden_layers=hidden_layers,
+            key=jax.random.PRNGKey(0),
+            activation=activation,
+        )
+        model = eqx.tree_deserialise_leaves(f, skeleton)
+
+    if hidden_layers != list(network.layers):
+        raise ValueError(
+            f"Exported .eqx hidden layers {hidden_layers} do not match the "
+            f"parent architecture {network.layers}."
+        )
+
+    return model
+
+
 def _params_from_eqx(
     parent: _ParentModel,
     spec: Any,
@@ -438,12 +523,30 @@ def _params_from_eqx(
     return arrays, eqx_path
 
 
+def _has_ckpt(parent: _ParentModel) -> bool:
+    return bool(glob.glob(os.path.join(parent.path, "ckpt", "*.h5")))
+
+
+def _has_cpp_header(parent: _ParentModel) -> bool:
+    return _find_file(parent.path, ["cpp_header/w1.inc", "w1.inc"]) is not None
+
+
+def _has_h5(parent: _ParentModel) -> bool:
+    return _find_file(
+        parent.path, ["export/model.h5", "model.h5", "export/*.h5", "*.h5"]
+    ) is not None
+
+
+def _has_eqx(parent: _ParentModel) -> bool:
+    return _find_eqx_path(parent.path) is not None
+
+
 #: ``auto`` tries these in order; the first that yields weights wins
 _PARENT_SOURCES = (
-    ("ckpt", _params_from_ckpt),
-    ("cpp_header", _params_from_cpp_header),
-    ("h5", _params_from_h5),
-    ("jaxpip", _params_from_eqx),
+    ("ckpt", _params_from_ckpt, _has_ckpt),
+    ("cpp_header", _params_from_cpp_header, _has_cpp_header),
+    ("h5", _params_from_h5, _has_h5),
+    ("jaxpip", _params_from_eqx, _has_eqx),
 )
 
 
@@ -451,34 +554,49 @@ def _load_parent_arrays(
     parent: _ParentModel,
     init_from: str = "auto",
 ) -> Tuple[List[np.ndarray], str]:
-    """Read the parent weights as a flat list (Keras ``get_weights()`` order)."""
+    """Read the parent weights as a flat list (Keras ``get_weights()`` order).
+
+    ``auto`` picks the first source that is actually present, in the documented
+    precedence ``ckpt -> cpp_header -> export/model.h5 -> export/*.eqx``.  The
+    probe only looks for the files; the reader then either succeeds or raises
+    its own error -- errors are never swallowed.
+    """
     spec = _spec_for(parent)
-    sources = dict(_PARENT_SOURCES)
+    readers = {name: reader for name, reader, _ in _PARENT_SOURCES}
 
     if init_from != "auto":
-        if init_from not in sources:
-            raise ValueError(f"Unknown init_from value: {init_from!r}")
+        if init_from not in readers:
+            raise ValueError(
+                f"Unknown init_from value {init_from!r}; choose 'auto', "
+                + ", ".join(repr(name) for name in readers)
+                + "."
+            )
 
-        arrays, path = sources[init_from](parent, spec)
+        arrays, path = readers[init_from](parent, spec)
         print(f"  [{'PARENT':^10}] Loaded weights from {init_from}: {path}")
 
         return arrays, path
 
-    errors: List[str] = []
+    available = [name for name, _, probe in _PARENT_SOURCES if probe(parent)]
 
-    for name, reader in _PARENT_SOURCES:
-        try:
-            arrays, path = reader(parent, spec)
-            print(f"  [{'PARENT':^10}] Loaded weights from {name}: {path}")
+    if not available:
+        raise RuntimeError(
+            f"No parent weights found under '{parent.path}'.  Looked for "
+            "ckpt/*.h5, cpp_header/w1.inc, export/model.h5 and export/*.eqx."
+        )
 
-            return arrays, path
-        except Exception as exc:  # try the next source
-            errors.append(f"  - {name}: {type(exc).__name__}: {exc}")
+    name = available[0]
 
-    raise RuntimeError(
-        "Could not load parent weights from any source under "
-        f"'{parent.path}':\n" + "\n".join(errors)
-    )
+    if len(available) > 1:
+        print(
+            f"  [{'PARENT':^10}] several weight sources present "
+            f"({', '.join(available)}); using '{name}'"
+        )
+
+    arrays, path = readers[name](parent, spec)
+    print(f"  [{'PARENT':^10}] Loaded weights from {name}: {path}")
+
+    return arrays, path
 
 
 def _load_parent_weights(net: Any, parent: _ParentModel, init_from: str) -> str:
@@ -522,16 +640,23 @@ def _freeze_except_last(net: Any, unfreeze_last: int) -> List[str]:
 def _split_indices(
     n: int,
     split: List[float],
+    seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """Partition ``range(n)`` exactly like ``cqpes train`` does.
 
     Thin wrapper around ``train._split_dataset`` so both pipelines produce the
-    same train/valid/test partition for the same ``n`` and ``split`` (the
-    indices are written to ``*_idx.txt`` and consumed by ``cqpes test``).
-    """
-    from cqpes.pipeline.train import _split_dataset
+    same train/valid/test partition for the same ``n``, ``split`` and ``seed``
+    (the indices are written to ``*_idx.txt`` and consumed by ``cqpes test``).
 
-    return _split_dataset(np.arange(n), split)
+    When ``seed`` is omitted it falls back to
+    :func:`cqpes.pipeline.train._resolve_split_seed`, i.e. ``CQPES_TRAIN_SEED``.
+    """
+    from cqpes.pipeline.train import _resolve_split_seed, _split_dataset
+
+    if seed is None:
+        seed = _resolve_split_seed()
+
+    return _split_dataset(np.arange(n), split, seed=seed)
 
 
 def _build_transfer_data(
@@ -651,6 +776,9 @@ def _run_transfer_rnc(
     parent: Any,
     dataset: Any,
     spec: Any,
+    workspace: Any,
+    data_out: str,
+    subset_idx_map: Dict[str, np.ndarray],
     params: Dict[str, np.ndarray],
     init_source: str,
     X: np.ndarray,
@@ -683,15 +811,6 @@ def _run_transfer_rnc(
         f"accept={config.rnc_lm.accept})"
     )
 
-    workspace = ExperimentWorkspace.create(config.workdir)
-    print(f"  [{'WORKDIR':^10}] {workspace.path}")
-
-    data_out = os.path.join(workspace.path, "transfer_data")
-    dataset.to_dir(data_out)
-
-    if parent.basis is not None and os.path.exists(parent.basis):
-        shutil.copy2(parent.basis, os.path.join(data_out, os.path.basename(parent.basis)))
-
     child_train_config = TrainConfig(
         data=data_out,
         workdir=workspace.path,
@@ -703,16 +822,15 @@ def _run_transfer_rnc(
     )
     workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
 
-    split = _split_indices(dataset.n_samples, config.split)
     s_v = (float(dataset.V_max) - float(dataset.V_min)) / 2.0
 
     session = TrainingSession(
         spec,
         X,
         y,
-        train_idx=split["train"],
-        valid_idx=split["valid"],
-        test_idx=split["test"],
+        train_idx=subset_idx_map["train"],
+        valid_idx=subset_idx_map["valid"],
+        test_idx=subset_idx_map["test"],
         sample_weight=weights,
         cfg=config.rnc_lm.to_minimize(),
         workdir=workspace.path,
@@ -798,9 +916,11 @@ def run_transfer(
     weighting: Optional[str] = None,
 ) -> None:
     from cqpes.pipeline.train import (
+        _describe_split_seed,
         _evaluate_weights,
         _load_weighting_func,
         _normalise_weights_per_split,
+        _resolve_split_seed,
         _save_indices,
     )
 
@@ -904,6 +1024,34 @@ def run_transfer(
     )
 
     # ------------------------------------------------------------------ #
+    # 3.5 child workspace + train/valid/test split -- engine agnostic
+    #
+    # Same contract as `cqpes train`: the workspace exists before either
+    # engine runs, and the split is drawn once, written to `*_idx.txt` once
+    # and printed once, so `rnc-lm` and `lm` see exactly the same partition
+    # for the same CQPES_TRAIN_SEED.
+    # ------------------------------------------------------------------ #
+    workspace = ExperimentWorkspace.create(config.workdir)
+    print(f"  [{'WORKDIR':^10}] {workspace.path}")
+
+    data_out = os.path.join(workspace.path, "transfer_data")
+    dataset.to_dir(data_out)
+
+    split_seed = _resolve_split_seed()
+    subset_idx_map = _split_indices(dataset.n_samples, config.split, seed=split_seed)
+    _save_indices(subset_idx_map, workspace.path)
+    print(
+        f"  [{'SPLIT':^10}] train/valid/test = "
+        f"{len(subset_idx_map['train'])}/{len(subset_idx_map['valid'])}/"
+        f"{len(subset_idx_map['test'])} | seed={_describe_split_seed(split_seed)}"
+    )
+
+    # carry the PIP basis / MSA engine so that cqpes export/predict can work
+    if parent.basis is not None and os.path.exists(parent.basis):
+        shutil.copy2(
+            parent.basis, os.path.join(data_out, os.path.basename(parent.basis))
+        )
+
     # ------------------------------------------------------------------ #
     # 4. engine routing, before any framework object exists
     #
@@ -937,6 +1085,9 @@ def run_transfer(
             parent=parent,
             dataset=dataset,
             spec=spec,
+            workspace=workspace,
+            data_out=data_out,
+            subset_idx_map=subset_idx_map,
             params=params,
             init_source=init_source,
             X=X,
@@ -1085,17 +1236,6 @@ def run_transfer(
 
     print(f"  [{'ENGINE':^10}] {engine_label} (settings from transfer.json)")
 
-    # child workspace (created before training so logs land there)
-    workspace = ExperimentWorkspace.create(config.workdir)
-    print(f"  [{'WORKDIR':^10}] {workspace.path}")
-
-    data_out = os.path.join(workspace.path, "transfer_data")
-    dataset.to_dir(data_out)
-
-    # carry the PIP basis / MSA engine so that cqpes export/predict can work
-    if parent.basis is not None and os.path.exists(parent.basis):
-        shutil.copy2(parent.basis, os.path.join(data_out, os.path.basename(parent.basis)))
-
     child_train_config = TrainConfig(
         data=data_out,
         workdir=workspace.path,
@@ -1105,9 +1245,6 @@ def run_transfer(
         split=config.split,
     )
     workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
-
-    subset_idx_map = _split_indices(dataset.n_samples, config.split)
-    _save_indices(subset_idx_map, workspace.path)
 
     # Weights are defined up to scale; normalise each split to mean 1 so the
     # engine (which normalises per batch) and Keras' metrics agree exactly.

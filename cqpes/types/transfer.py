@@ -80,9 +80,10 @@ class TransferOptions:
     # (same mechanism as ``cqpes train -w``).  Without it, uniform weighting
     # is used.
 
-    # where to take the parent weights from:
-    #   "auto"      -> ckpt/*.h5, then cpp_header/*.inc, then export/model.h5,
-    #                  then export/*.eqx
+    # where to take the parent weights from (the parent itself must be a
+    # cqpes workspace -- see `transfer.py::_load_parent_model`):
+    #   "auto"      -> the first of ckpt/*.h5, cpp_header/*.inc,
+    #                  export/model.h5, export/*.eqx that is present
     #   "ckpt" | "cpp_header" | "h5" | "jaxpip"
     init_from: Literal["auto", "ckpt", "cpp_header", "h5", "jaxpip"] = "auto"
 

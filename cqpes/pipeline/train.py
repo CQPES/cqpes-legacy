@@ -149,16 +149,75 @@ def _normalise_weights_per_split(
     return w
 
 
+_SPLIT_SEED: Optional[int] = None
+
+
+def _resolve_split_seed() -> int:
+    """Seed for the train/valid/test partition.
+
+    ``CQPES_TRAIN_SEED`` pins the partition: every run that exports the same
+    value sees exactly the same train/valid/test sets, which is what makes two
+    fits comparable (and a run reproducible).  When the variable is unset a
+    seed is drawn once per process and printed by the pipelines, so a run can
+    be reproduced afterwards by exporting the printed value.
+
+    The value is cached because ``cqpes transfer`` resolves the seed in more
+    than one place and every caller within a single run must agree.
+    """
+    global _SPLIT_SEED
+
+    if _SPLIT_SEED is None:
+        raw = os.environ.get("CQPES_TRAIN_SEED", "").strip()
+        if raw:
+            try:
+                seed = int(raw)
+            except ValueError:
+                raise ValueError(
+                    f"CQPES_TRAIN_SEED must be an integer, got {raw!r}"
+                ) from None
+            if seed < 0:
+                raise ValueError(
+                    f"CQPES_TRAIN_SEED must be non-negative, got {seed}"
+                )
+        else:
+            seed = int(np.random.SeedSequence().entropy % (2**31))
+        _SPLIT_SEED = seed
+
+    return _SPLIT_SEED
+
+
+def _reset_split_seed_cache() -> None:
+    """Forget the cached seed (tests only)."""
+    global _SPLIT_SEED
+    _SPLIT_SEED = None
+
+
+def _describe_split_seed(seed: int) -> str:
+    """Human-readable provenance for ``seed`` (log lines only)."""
+    if os.environ.get("CQPES_TRAIN_SEED", "").strip():
+        return f"{seed} (CQPES_TRAIN_SEED)"
+    return f"{seed} (drawn; export CQPES_TRAIN_SEED={seed} to reproduce)"
+
+
 def _split_dataset(
     indices: np.ndarray,
     split_ratio: List[float],
+    seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
+    """Partition ``indices`` into train/valid/test.
+
+    ``seed`` is forwarded to :func:`sklearn.model_selection.train_test_split`
+    as ``random_state``: the same seed always yields the same partition, and
+    ``None`` (the default) keeps the historical, unseeded behaviour.
+    """
     r_train, r_valid, r_test = split_ratio
 
-    train_idx, valid_idx = train_test_split(indices, test_size=(1 - r_train))
+    train_idx, valid_idx = train_test_split(
+        indices, test_size=(1 - r_train), random_state=seed
+    )
 
     valid_idx, test_idx = train_test_split(
-        valid_idx, test_size=(r_test / (1 - r_train))
+        valid_idx, test_size=(r_test / (1 - r_train)), random_state=seed
     )
 
     return {
@@ -290,8 +349,14 @@ def run_train(
     n_samples = len(X)
 
     indices = np.arange(n_samples)
-    subset_idx_map = _split_dataset(indices, config.split)
+    split_seed = _resolve_split_seed()
+    subset_idx_map = _split_dataset(indices, config.split, seed=split_seed)
     _save_indices(subset_idx_map, workspace.path)
+    print(
+        f"  [{'SPLIT':^10}] train/valid/test = "
+        f"{len(subset_idx_map['train'])}/{len(subset_idx_map['valid'])}/"
+        f"{len(subset_idx_map['test'])} | seed={_describe_split_seed(split_seed)}"
+    )
 
     # 3.5 force-aided fitting context
     # residual layout: [y | sqrt(force_weight) * F / f_scale] per sample.
