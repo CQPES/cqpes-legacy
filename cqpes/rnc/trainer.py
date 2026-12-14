@@ -668,39 +668,66 @@ class SessionResult:
     checkpoints: Tuple[str, ...] = ()
 
 
+#: the metrics the 2.x Keras ``verbose=2`` line carried, in that order
+_EPOCH_METRICS = (
+    ("loss", "loss"),
+    ("mse", "mse"),
+    ("E_MAE", "E_MAE(meV)"),
+    ("E_RMSE", "E_RMSE(meV)"),
+)
+
+
 def _format_epoch_line(
     logs: EpochLogs,
+    record: Dict[str, float],
     epochs: int,
-    val: Optional[float],
     improved: bool,
     seconds: float,
     stop: Optional[str],
 ) -> str:
-    """One stdout line per epoch (the v2 ``verbose=2`` line, restored).
+    """One stdout line per epoch -- the v2 ``verbose=2`` metric block.
 
-    ``*`` marks a new best checkpoint -- the same condition that writes one.
+    The metric names and order follow the Keras line the 2.x engine printed
+    (``loss``, ``mse``, ``E_MAE(meV)``, ``E_RMSE(meV)``, ``wmse``, then the
+    ``val_*`` twins); the RNC diagnostics (``trials``, ``damp``, ``t``) are
+    appended after them.  ``*`` marks a new best checkpoint -- the same
+    condition that writes one.
     """
-    parts = [
-        f"  [{'EPOCH':^10}] {logs.epoch:>5d}/{epochs}",
-        f"loss={logs.loss:.4e}",
-    ]
+    parts = [f"  [{'EPOCH':^10}] {logs.epoch:>5d}/{epochs}"]
 
-    if val is not None:
-        parts.append(f"val={val:.4e}")
+    for prefix in ("", "val_"):
+        for key, label in _EPOCH_METRICS:
+            name = f"{prefix}{key}"
+
+            if name in record:
+                parts.append(f"{prefix}{label}: {record[name]:.4e}")
+
+        for extra in ("F_MAE(meV/A)", "F_RMSE(meV/A)"):
+            name = f"{prefix}{extra}"
+
+            if name in record:
+                parts.append(f"{name}: {record[name]:.4e}")
+
+        name = f"{prefix}wmse"
+
+        if name in record:
+            parts.append(f"{name}: {record[name]:.4e}")
 
     parts += [
-        f"trials={logs.trials}",
-        f"damp={logs.damping_factor:.1e}",
-        f"t={seconds:.2f}s",
+        f"trials: {logs.trials}",
+        f"damp: {logs.damping_factor:.1e}",
+        f"t: {seconds:.2f}s",
     ]
 
+    line = " - ".join(parts)
+
     if improved:
-        parts.append("*")
+        line += "  *"
 
     if stop is not None:
-        parts.append(f"stop={stop}")
+        line += f"  stop: {stop}"
 
-    return "  ".join(parts)
+    return line
 
 
 class TrainingSession:
@@ -911,8 +938,8 @@ class TrainingSession:
                     print(
                         _format_epoch_line(
                             epoch_logs,
+                            record,
                             epochs=self.epochs,
-                            val=None if self.valid_idx is None else value,
                             improved=improved,
                             seconds=epoch_seconds,
                             stop=epoch_logs.stop,

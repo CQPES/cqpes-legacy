@@ -23,11 +23,17 @@ from cqpes.rnc.spec import ParamSpec
 from cqpes.rnc.trainer import TrainingSession
 from cqpes.types.train import NetworkConfig
 
-EPOCH_LINE = re.compile(
-    r"^\s+\[  EPOCH   \] +\d+/\d+  loss=\d\.\d{4}e[+-]\d+"
-    r"(  val=\d\.\d{4}e[+-]\d+)?  trials=\d+  damp=\d\.\de[+-]\d+  t=\d+\.\d\ds"
-    r"(  \*)?\s*$"
-)
+EPOCH_HEAD = re.compile(r"^\s+\[  EPOCH   \] +\d+/\d+ - ")
+
+
+def _metrics(value):
+    return re.compile(rf" - {re.escape(value)}: \d\.\d{{4}}e[+-]\d+")
+
+
+# the metric block the 2.x Keras ``verbose=2`` line carried, in that order
+TRAIN_METRICS = ("loss", "mse", "E_MAE(meV)", "E_RMSE(meV)", "wmse")
+VAL_METRICS = tuple("val_" + m for m in TRAIN_METRICS)
+TAIL_FIELDS = ("trials", "damp", "t")
 
 
 def _spec():
@@ -61,6 +67,7 @@ def _run(progress, epochs=4, with_valid=True):
         workdir=None,
         epochs=epochs,
         save_checkpoints=False,
+        e_unit=1000.0,          # meV per scaled unit -> E_MAE(meV) is logged
         progress=progress,
     )
 
@@ -79,8 +86,20 @@ class EpochProgressTest(unittest.TestCase):
         self.assertEqual(len(lines), 4)
 
         for line in lines:
-            self.assertRegex(line, EPOCH_LINE)
-            self.assertIn("val=", line)
+            self.assertRegex(line, EPOCH_HEAD)
+
+            for name in TRAIN_METRICS + VAL_METRICS:
+                self.assertRegex(line, _metrics(name))
+
+            for name in TAIL_FIELDS:
+                self.assertIn(f" - {name}: ", line)
+
+    def test_metric_order_matches_the_2x_line(self):
+        line = _run(progress=True)[0]
+        names = TRAIN_METRICS + VAL_METRICS
+        positions = [line.index(f" - {name}: ") for name in names]
+
+        self.assertEqual(positions, sorted(positions))
 
     def test_without_validation_split(self):
         lines = _run(progress=True, with_valid=False)
@@ -88,7 +107,10 @@ class EpochProgressTest(unittest.TestCase):
         self.assertEqual(len(lines), 4)
 
         for line in lines:
-            self.assertNotIn("val=", line)
+            for name in TRAIN_METRICS:
+                self.assertRegex(line, _metrics(name))
+
+            self.assertNotIn("val_", line)
 
     def test_improvement_marker(self):
         lines = _run(progress=True)
