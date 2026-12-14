@@ -24,7 +24,7 @@ can be imported without pulling JAX in, which is what lets
 
 from importlib import import_module
 
-__version__ = "3.0.4"
+__version__ = "3.0.5"
 
 #: Submodules are imported lazily: ``cqpes.rnc.config`` and
 #: ``cqpes.rnc.controller`` are pure Python, so importing them (e.g. from
