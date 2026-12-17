@@ -93,12 +93,14 @@ def main() -> None:
         help="Path to prepare.json",
     )
 
-    prepare_parser.add_argument(
+    backend_group = prepare_parser.add_mutually_exclusive_group(required=True)
+
+    backend_group.add_argument(
         "--msa",
         help="Path to compiled MSA .so module",
     )
 
-    prepare_parser.add_argument(
+    backend_group.add_argument(
         "--jaxpip",
         help="Path to JaxPIP basis file",
     )
@@ -334,7 +336,7 @@ def main() -> None:
 
     if args.command == "prepare":
         if (args.msa is not None) and (args.jaxpip is not None):
-            raise RuntimeError(
+            parser.error(
                 "Conflict detected: Cannot specify both '--msa' and '--jaxpip' "
                 "simultaneously. Please choose one backend."
             )
@@ -348,6 +350,11 @@ def main() -> None:
             _run_prepare_jaxpip(
                 args.config,
                 basis_file=args.jaxpip,
+            )
+        else:
+            parser.error(
+                "Must specify exactly one backend: '--msa <lib.so>' or "
+                "'--jaxpip <basis.json[.gz]>'."
             )
     elif args.command == "train":
         _run_train(args.config, weighting=args.weighting)

@@ -15,16 +15,16 @@ def _setup_tensorflow(
 ) -> None:
     """Initialise TensorFlow with an explicit GPU policy.
 
-    CQPES uses TensorFlow for two very different jobs:
+    CQPES keeps the JAX ``rnc-lm`` training, ``test``, ``export``, and MSA
+    ``predict`` paths TensorFlow-free (checkpoints and ``export/model.h5`` are
+    read/written directly via :mod:`h5py` in ``cqpes.utils.weights``).
+    TensorFlow is only imported when:
 
-    * the classic ``lm`` engine, where TF **is** the training engine;
-    * checkpoint (de)serialization, where the JAX ``rnc-lm`` engine only needs
-      Keras' HDF5 writer.
-
-    In the second case TF must not touch the GPU: TF 2.x reserves (nearly) the
-    whole device on its first allocation, which starves the JAX engine running
-    in the same process (observed as ``RESOURCE_EXHAUSTED: Out of memory while
-    trying to allocate 1.03 GiB`` on a 24 GB card).
+    * the classic ``lm`` engine is selected, where TF **is** the training
+      engine (``gpu_policy="full"``);
+    * legacy Keras-object utilities (``cqpes.utils.weights.load_weights_into``
+      / ``save_weights``) are explicitly invoked on a GPU host, where TF must
+      not claim VRAM away from JAX (``gpu_policy="hidden"``).
 
     Args:
         use_gpu: historical flag; ``False`` means ``gpu_policy="hidden"``.

@@ -8,7 +8,10 @@ from matplotlib import pyplot as plt
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 from cqpes.types import CQPESData, TrainConfig
+from cqpes.utils.forces import compute_v_p_scale
+from cqpes.utils.mlp import mlp_forward, mlp_forward_and_grad
 from cqpes.utils.train import find_best_checkpoint
+from cqpes.utils.weights import load_arrays
 from cqpes.utils.workspace import ExperimentWorkspace
 
 # 1 eV in cm^-1 (CODATA 2022: 219474.63136314112 / 27.211386245981167).
@@ -25,17 +28,6 @@ def run_test(
 ) -> None:
     if unit not in _ERR_SCALE:
         raise ValueError(f"unsupported unit: {unit!r} (choose 'eV' or 'wavenumber')")
-    
-    # lazy import
-    from cqpes._env import _setup_tensorflow
-
-    _setup_tensorflow()
-
-    # lazy import (must run after _setup_tensorflow so tf.keras resolves
-    # to tf_keras; otherwise PIPNNForceModel becomes a Keras-3 model and
-    # the checkpoint loader silently skips it)
-
-    from cqpes.utils.model import PIPNNForceModel, build_network
 
     # 1. existing workspace
     workspace = ExperimentWorkspace.from_existing(workdir_path)
@@ -64,19 +56,17 @@ def run_test(
         for name in ["Train", "Valid", "Test"]
     }
 
-    # 3. find best checkpoint
+    # 3. find best checkpoint & load weights directly via h5py (TF-free)
     best_ckpt_path, label = find_best_checkpoint(workspace.path)
+    arrays = load_arrays(best_ckpt_path)
 
     print(f"  [{'WORKDIR':^10}] {workspace.path}")
     print(f"  [{'MODEL':^10}] Target: {os.path.basename(best_ckpt_path)}")
 
-    # 4. build network
-    input_dim = len(phys_dict["p_min"]) - 1
-    model = build_network(train_config, input_dim=input_dim)
-
-    # 5. estimate error
+    # 4. evaluate energy (and analytic forces when present) in pure FP64 NumPy
     dataset = CQPESData.from_dir(train_config.data)
     X_scaled, V_true = dataset.X[:, 1:], dataset.V.reshape((-1, 1))
+    activation = str(train_config.network.activation)
 
     has_forces = dataset.F is not None
 
@@ -87,60 +77,19 @@ def run_test(
                 f"{train_config.data}. Please re-run 'cqpes prepare'."
             )
 
-        force_weight = train_config.fit.force_weight
-        n_cart = dataset.F.shape[1] * 3
-
-        # must match the training-time normalization (see run_train)
-        f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
-
-        if f_scale < 1.0e-12:
-            f_scale = 1.0
-
-        v_p_scale = (
-            (
-                phys_dict["V_max"] - phys_dict["V_min"]
-            )
-            / (phys_dict["p_max"][1:] - phys_dict["p_min"][1:])
-        ) / f_scale
-
-        eval_model = PIPNNForceModel(
-            network=model,
-            n_cart=n_cart,
-            v_p_scale=v_p_scale,
-            force_weight=force_weight,
+        n_cart = int(dataset.F.shape[1] * 3)
+        v_p_scale = compute_v_p_scale(
+            phys_dict["p_min"],
+            phys_dict["p_max"],
+            float(phys_dict["V_min"]),
+            float(phys_dict["V_max"]),
         )
-
-        packed = np.concatenate(
-            [
-                X_scaled,
-                dataset.dp[:, :, 1:].reshape((len(X_scaled), -1)),
-            ],
-            axis=1,
-        )
-    else:
-        eval_model = model
-
-    # NOTE: the wrapper must mirror the training-time nesting (``model/``) so
-    # the checkpoint variables match by name (strict load); see
-    # cqpes.utils.weights.
-    from cqpes.utils.weights import load_weights_into
-
-    model_wrapper = load_weights_into(
-        eval_model,
-        best_ckpt_path,
-        input_shape=(1, packed.shape[1] if has_forces else input_dim),
-    )
-
-    if has_forces:
-        out = eval_model(packed, training=False).numpy()
-
-        y, F_pred = (
-            out[:, :1],
-            out[:, 1:] * f_scale / np.sqrt(force_weight),
-        )
+        y, dydx = mlp_forward_and_grad(X_scaled, arrays, activation)
+        dV_dp = dydx * v_p_scale[None, :]
+        F_pred = -np.einsum("ni,nci->nc", dV_dp, dataset.dp[:, :, 1:])
         F_true = dataset.F.reshape((-1, n_cart))
     else:
-        y = model_wrapper(X_scaled, training=False).numpy()
+        y = mlp_forward(X_scaled, arrays, activation)
 
     V_pred = CQPESData.unscale(y, phys_dict["V_min"], phys_dict["V_max"])
 

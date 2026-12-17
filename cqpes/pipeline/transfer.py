@@ -395,14 +395,8 @@ def _params_from_h5(
     parent: _ParentModel,
     spec: Any,
 ) -> Tuple[List[np.ndarray], str]:
-    """Legacy full Keras model (``export/model.h5``) -- the only TF source.
-
-    TensorFlow is imported here, on demand, and with its GPU hidden.  When the
-    classic engine is running TF already owns the device, so the setup is
-    skipped (``set_visible_devices`` after initialisation would change device
-    placement mid-run).
-    """
-    import sys
+    """Legacy full Keras model (``export/model.h5``), loaded TF-free via h5py."""
+    from cqpes.utils.weights import load_arrays
 
     h5_path = _find_file(
         parent.path,
@@ -412,15 +406,7 @@ def _params_from_h5(
     if h5_path is None:
         raise FileNotFoundError(f"No Keras .h5 model found under '{parent.path}'.")
 
-    if "tensorflow" not in sys.modules:
-        from cqpes._env import _setup_tensorflow
-
-        _setup_tensorflow(gpu_policy="hidden")
-
-    import tensorflow as tf
-
-    src = tf.keras.models.load_model(h5_path, compile=False)
-    weights = [np.asarray(w) for w in src.get_weights()]
+    weights = [np.asarray(w, dtype=np.float64) for w in load_arrays(h5_path)]
 
     if len(weights) != 2 * spec.n_layers:
         raise ValueError(
@@ -809,51 +795,32 @@ def _run_transfer_rnc(
     force_spec = None
     f_unit = None
     if has_forces:
-        if dataset.dp is None:
-            raise RuntimeError(
-                f"High-level data set '{config.data}' has forces but no dp.npy. "
-                "Re-run 'cqpes prepare' with the 'force' entry."
-            )
+        from cqpes.utils.forces import build_force_packing
 
-        f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
-        if f_scale < 1.0e-12:
-            f_scale = 1.0
-
-        n_cart = int(dataset.F.shape[1] * 3)
-        force_weight = float(opts.force_weight)
-        fit_x = np.concatenate(
-            [
-                X,
-                dataset.dp[:, :, 1:].reshape((dataset.n_samples, -1)),
-            ],
-            axis=1,
+        fp = build_force_packing(
+            X_scaled=X,
+            y_scaled=y,
+            F=dataset.F,
+            dp=dataset.dp,
+            p_min=dataset.p_min,
+            p_max=dataset.p_max,
+            V_min=dataset.V_min,
+            V_max=dataset.V_max,
+            force_weight=opts.force_weight,
+            data_label=config.data,
         )
-        fit_y = np.concatenate(
-            [
-                y.reshape((-1, 1)),
-                np.sqrt(force_weight)
-                * dataset.F.reshape((dataset.n_samples, -1))
-                / f_scale,
-            ],
-            axis=1,
-        )
-        v_p_scale = (float(dataset.V_max) - float(dataset.V_min)) / (
-            dataset.p_max[1:] - dataset.p_min[1:]
-        )
+        fit_x, fit_y = fp.fit_x, fp.fit_y
+        assert fit_y is not None
         force_spec = ForceSpec(
             n_feat=int(X.shape[1]),
-            n_cart=n_cart,
-            v_p_scale=tuple(float(v) for v in (v_p_scale / f_scale)),
-            force_weight=force_weight,
+            n_cart=fp.n_cart,
+            v_p_scale=tuple(float(v) for v in fp.v_p_scale_norm),
+            force_weight=fp.force_weight,
         )
-        f_unit = (
-            float(f_scale / np.sqrt(force_weight) * 1.0e3)
-            if force_weight > 0.0
-            else None
-        )
+        f_unit = fp.f_unit
         print(
-            f"  [{'FORCE':^10}] Force-aided TL | force_weight={force_weight:g} | "
-            f"F_rms={f_scale:.4f} eV/A"
+            f"  [{'FORCE':^10}] Force-aided TL | force_weight={fp.force_weight:g} | "
+            f"F_rms={fp.f_scale:.4f} eV/A"
         )
     else:
         fit_x, fit_y = X, y
@@ -1228,57 +1195,45 @@ def run_transfer(
     # 5.5 packed inputs / targets (energy | force) + sqrt(w)
     # ------------------------------------------------------------------ #
     if has_forces:
-        if dataset.dp is None:
-            raise RuntimeError(
-                f"High-level data set '{config.data}' has forces but no dp.npy. "
-                "Re-run 'cqpes prepare' with the 'force' entry."
-            )
+        from cqpes.utils.forces import build_force_packing
 
-        f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
-        if f_scale < 1.0e-12:
-            f_scale = 1.0
-
-        n_cart = dataset.F.shape[1] * 3
-        force_weight = opts.force_weight
-
-        fit_x = np.concatenate(
-            [
-                X,
-                dataset.dp[:, :, 1:].reshape((dataset.n_samples, -1)),
-            ],
-            axis=1,
+        fp = build_force_packing(
+            X_scaled=X,
+            y_scaled=y,
+            F=dataset.F,
+            dp=dataset.dp,
+            p_min=p_min,
+            p_max=p_max,
+            V_min=V_min,
+            V_max=V_max,
+            force_weight=opts.force_weight,
+            data_label=config.data,
         )
-        fit_y = np.concatenate(
-            [
-                y.reshape((-1, 1)),
-                np.sqrt(force_weight)
-                * dataset.F.reshape((dataset.n_samples, -1))
-                / f_scale,
-            ],
-            axis=1,
-        )
+        fit_x, fit_y = fp.fit_x, fp.fit_y
+        assert fit_y is not None
 
-        v_p_scale = (V_max - V_min) / (p_max[1:] - p_min[1:])
         inner = PIPNNForceModel(
             network=net,
-            n_cart=n_cart,
-            v_p_scale=v_p_scale / f_scale,
-            force_weight=force_weight,
+            n_cart=fp.n_cart,
+            v_p_scale=fp.v_p_scale_norm,
+            force_weight=fp.force_weight,
         )
         inner.build((None, fit_x.shape[1]))
 
         print(
-            f"  [{'FORCE':^10}] Force-aided TL | force_weight={force_weight:g} | "
-            f"F_rms={f_scale:.4f} eV/A"
+            f"  [{'FORCE':^10}] Force-aided TL | force_weight={fp.force_weight:g} | "
+            f"F_rms={fp.f_scale:.4f} eV/A"
         )
     else:
         inner = net
         fit_x = X
         fit_y = y
 
-    # The weights are NOT folded into the data here: they are handed to keras'
-    # ``fit(sample_weight=...)`` below and enter the residual inside the
-    # engine (``Trainer._residuals``), exactly like ``cqpes train -w``.
+    # Under upstream ``tf_levenberg_marquardt`` (classic LM), ``sample_weight``
+    # is forwarded to Keras' weighted metric stream (``val_wmse`` / checkpoint
+    # selection) while the LM solver fits the unweighted residual
+    # (``weighting_semantics.mode = "log"``).  For genuine weighted least
+    # squares in the objective, use the JAX ``"rnc-lm"`` engine.
     model = inner
     model.build((None, fit_x.shape[1]))
 
@@ -1330,11 +1285,9 @@ def run_transfer(
     # ------------------------------------------------------------------ #
     # 7. compile + fit
     # ------------------------------------------------------------------ #
-    # The trust-ratio (RNC) step implementation in the vendored LM engine
-    # assumes an overdetermined residual system.  With very small high-level
-    # sets (or unfreeze_last >= 2) there can be more trainable parameters than
-    # residuals; the classic LM step handles that case correctly, so switch to
-    # it explicitly.
+    # With very small high-level sets (or unfreeze_last >= 2) there can be
+    # more trainable parameters than residuals; upstream classic LM handles
+    # underdetermined solves natively.
     n_residuals = int(fit_y.shape[1] * len(subset_idx_map["train"]))
     if n_residuals < n_trainable:
         print(
@@ -1345,11 +1298,10 @@ def run_transfer(
 
     wrapper = lm_module.model.ModelWrapper(model)
 
-    # NOTE on weighting: identical to ``cqpes train -w``.  The weights reach
-    # ``Trainer._residuals`` (r = sqrt(w) * (y - pred)), so the LM solve is a
-    # weighted least squares; with per-split mean-1 normalisation
-    # ``loss == wmse`` and ``val_loss == val_wmse``, and ``mse`` stays the
-    # unweighted reference.
+    # Under upstream ``tf_levenberg_marquardt``, ``sample_weight`` reaches the
+    # Keras metric stream (``wmse`` / ``val_wmse`` for checkpoint selection and
+    # early stopping) while ``mse`` stays unweighted; per-split mean-1
+    # normalisation keeps weighted metrics comparable across splits.
     wrapper.compile(
         optimizer=tf.keras.optimizers.SGD(learning_rate=config.fit.lr),
         loss=lm_module.loss.MeanSquaredError(),

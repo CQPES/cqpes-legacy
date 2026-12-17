@@ -9,7 +9,9 @@ from cqpes.interface.potential import CQPESBasePot
 from cqpes.pipeline.prepare.msa import v_calc_p
 from cqpes.types.data import CQPESData
 from cqpes.types.train import TrainConfig
+from cqpes.utils.mlp import mlp_forward, mlp_forward_and_grad
 from cqpes.utils.msa import load_msa_so
+from cqpes.utils.weights import load_arrays
 from cqpes.utils.workspace import ExperimentWorkspace
 
 
@@ -19,11 +21,6 @@ class CQPESMSAPot(CQPESBasePot):
         workdir: str,
         force_mode: Literal["analytical", "numerical"] = "analytical",
     ) -> None:
-        # lazy import
-        from cqpes._env import _setup_tensorflow
-
-        _setup_tensorflow()
-
         # attributes
         self.workspace = ExperimentWorkspace.from_existing(workdir)
         self.force_mode = force_mode
@@ -119,14 +116,6 @@ class CQPESMSAPot(CQPESBasePot):
     def _build_network(
         self,
     ) -> None:
-        import tensorflow as tf
-
-        from cqpes.utils.model import (
-            forward_collect,
-            input_grad_from_activations,
-        )
-        from cqpes.utils.model import build_network
-
         export_model_path = os.path.join(
             self.workspace.get_subpath("export"),
             "model.h5",
@@ -140,35 +129,15 @@ class CQPESMSAPot(CQPESBasePot):
             )
 
         input_dim = len(self.p_min)
-        model = build_network(self.config, input_dim=input_dim)
-        model.load_weights(export_model_path)
+        arrays = load_arrays(export_model_path)
+        if int(arrays[0].shape[0]) != input_dim:
+            raise ValueError(
+                f"Model input dim {arrays[0].shape[0]} != expected {input_dim} "
+                f"from {export_model_path}"
+            )
 
-        self.net = model
-
-        @tf.function(
-            input_signature=[
-                tf.TensorSpec(
-                    shape=[None, input_dim],
-                    dtype=tf.float64,
-                )
-            ],
-            jit_compile=True,
-        )
-        def _forward_grad(
-            X: tf.Tensor,
-        ):
-            """Fused (y, dy/dX): one forward pass + the analytic matmul chain
-            W1 diag(s1') ... W_out, identical (to round-off) to a
-            GradientTape backward but without a nested tape."""
-            acts = forward_collect(self.net, X)
-
-            y = acts[-1]
-
-            dydx = input_grad_from_activations(self.net, acts)
-
-            return y, dydx
-
-        self._tf_forward_grad = _forward_grad
+        self._weights = [np.asarray(a, dtype=np.float64) for a in arrays]
+        self._activation = str(self.config.network.activation)
 
     def get_energy(
         self,
@@ -190,10 +159,8 @@ class CQPESMSAPot(CQPESBasePot):
         # 2. p -> X in [-1, 1]
         x_scaled = CQPESData.rescale(p_feat, self.p_min, self.p_max)
 
-        # 3. X -> y (grad discarded, single traced graph shared with forces)
-        y_scaled, _ = self._tf_forward_grad(x_scaled)
-
-        y_scaled = y_scaled.numpy()
+        # 3. X -> y (pure FP64 NumPy, TF-free)
+        y_scaled = mlp_forward(x_scaled, self._weights, self._activation)
 
         # 4. y in [-1, 1] -> V
         V_eV = CQPESData.unscale(y_scaled, self.V_min, self.V_max).flatten()
@@ -223,11 +190,11 @@ class CQPESMSAPot(CQPESBasePot):
         # p_feat = p_raw[:, 1:]
         X_scaled = CQPESData.rescale(p_raw[:, 1:], self.p_min, self.p_max)
 
-        # network gradient (analytic chain, y discarded)
-        _, grad_raw = self._tf_forward_grad(X_scaled)
+        # network gradient (analytic chain in pure FP64 NumPy, TF-free)
+        _, grad_raw = mlp_forward_and_grad(X_scaled, self._weights, self._activation)
 
         # scaling factor
-        dV_dp_batch = grad_raw.numpy() * self._V_p_scale
+        dV_dp_batch = grad_raw * self._V_p_scale
 
         return self._assemble_forces(xyz, xyz_arr, p_raw, dV_dp_batch)
 
@@ -260,17 +227,19 @@ class CQPESMSAPot(CQPESBasePot):
 
         X_scaled = CQPESData.rescale(p_raw[:, 1:], self.p_min, self.p_max)
 
-        y_scaled, grad_raw = self._tf_forward_grad(X_scaled)
+        y_scaled, grad_raw = mlp_forward_and_grad(
+            X_scaled, self._weights, self._activation
+        )
 
         V_eV = CQPESData.unscale(
-            y_scaled.numpy(),
+            y_scaled,
             self.V_min,
             self.V_max,
         ).flatten()
 
         energy = ((V_eV / Hartree) + self.ref_energy) if return_au else V_eV
 
-        dV_dp_batch = grad_raw.numpy() * self._V_p_scale
+        dV_dp_batch = grad_raw * self._V_p_scale
 
         forces = self._assemble_forces(xyz, xyz_arr, p_raw, dV_dp_batch)
 

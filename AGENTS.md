@@ -16,7 +16,7 @@ For end-user PES fitting workflows when *using* CQPES in external research proje
 | `cqpes/pipeline/transfer.py` | Transfer learning (`cqpes transfer`): parent workspace probing, trunk freezing, parent scaling reuse, JAX & TF routing. |
 | `cqpes/pipeline/{test,export,predict,run}.py` | Evaluation/plots (`-u eV\|wavenumber`), multi-format export (`h5`, `jaxpip`, `potfit`, `cpp_header`), ASE prediction & Opt/TS/Freq/MD. |
 | `cqpes/interface/` | Runtime potential wrappers (`CQPESPot`, `CQPESCalculator`, `potential/{jaxpip,msa,dispatch}.py`). |
-| `cqpes/utils/` | TF model & analytic force wrapper (`model.py`), direct `h5py` Keras-2 weight I/O (`weights.py`), workspace backup (`workspace.py`), checkpoint/MSA helpers. |
+| `cqpes/utils/` | Shared force packing (`forces.py`), pure-NumPy FP64 MLP evaluator (`mlp.py`), direct `h5py` Keras-2 weight/model I/O (`weights.py`), TF model & force wrapper (`model.py`), workspace backup (`workspace.py`), checkpoint/MSA helpers. |
 | `cqpes/cli/entries.py` | `cqpes` CLI entrypoint with line-buffered stdout. |
 | `skills/cqpes/SKILL.md` | Operational Agent Skill for users fitting and exporting PIP-NN PESs with CQPES. |
 | `tests/` | Unit & integration test suite covering RNC-LM (M0–M4, force head), config/seeds, WLS, transfer contracts, HDF5 parity, and TF isolation. |
@@ -40,7 +40,7 @@ Targeted test runs by subsystem:
 ## Hard Invariants (Do Not Break)
 
 1. **Strict JAX / TensorFlow isolation**:
-   - `cqpes/rnc/*` and `cqpes/types/*` must never import TensorFlow at module load time, and `rnc-lm` training (`run_train` / `run_transfer`) must never import TensorFlow (`tests/test_weights.py::NoTensorFlowInJaxTrainingTest`).
+   - `cqpes/rnc/*`, `cqpes/types/*`, `rnc-lm` training/transfer, `cqpes test`, `cqpes export` (all four targets), and `CQPESMSAPot` (MSA `predict`/`run`) must never import TensorFlow (`tests/test_weights.py::NoTensorFlowInJaxTrainingTest`, `tests/test_tf_free_and_fixes.py`).
    - `_setup_tensorflow(gpu_policy="hidden")` hides GPUs via `tf.config.set_visible_devices([], "GPU")`; **never** set `CUDA_VISIBLE_DEVICES=-1` (that disables GPU for JAX too).
 2. **Double precision & unit contracts**:
    - Keep `float64` across both stacks; never silently downcast features, residuals, weights, or gradients to `float32`.

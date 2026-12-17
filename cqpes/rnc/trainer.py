@@ -466,17 +466,17 @@ class Trainer:
             lam_eff = lam * lam_scale
             fac = GEOM.factor_damped(JJ, lam_eff, J=J, scale=scale, fletcher=False)
 
-            c1 = -GEOM.solve_damped(fac, rhs)
             res = GEOM.rnc_coefficients(
                 taylor_fn, flat, rhs, K=K, chol=fac, scale=scale, free=free
             )
             stacked = jnp.stack(res.c)
+            c1_free = res.c_free[0] if res.c_free else stacked[0]
 
             # the same values the eager path uses for its decisions; the
             # finiteness check is on c_1 only, exactly like `driver.step`
             return (
                 stacked,
-                -(c1 @ rhs),
+                -(c1_free @ rhs),
                 r,
                 lam_scale,
                 rhs_norm,

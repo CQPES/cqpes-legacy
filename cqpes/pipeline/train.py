@@ -10,6 +10,12 @@ from sklearn.model_selection import train_test_split
 
 from cqpes.types import CQPESData, TrainConfig
 from cqpes.types.train import FitConfig
+from cqpes.utils.forces import (
+    ForcePacking,
+    build_force_packing,
+    compute_force_scale,
+    compute_v_p_scale,
+)
 from cqpes.utils.workspace import ExperimentWorkspace
 
 
@@ -358,6 +364,7 @@ def _run_rnc_engine(
     has_forces: bool,
     input_dim: Optional[int] = None,
     f_scale: Optional[float] = None,
+    force_packing: Optional[ForcePacking] = None,
     init_seed: Optional[int] = None,
 ) -> Any:
     """Train with the JAX RNC-LM engine (``cqpes.rnc``).
@@ -380,27 +387,33 @@ def _run_rnc_engine(
     force_spec = None
     f_unit = None
     if has_forces:
-        if dataset.F is None:
-            raise ValueError("has_forces=True requires dataset.F to be present.")
-        force_weight = float(config.fit.force_weight)
-        n_cart = int(dataset.F.shape[1] * 3)
-        if f_scale is None:
-            f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
-            if f_scale < 1.0e-12:
-                f_scale = 1.0
-        v_p_scale = (dataset.V_max - dataset.V_min) / (
-            dataset.p_max[1:] - dataset.p_min[1:]
-        )
+        if force_packing is not None:
+            n_cart = force_packing.n_cart
+            v_p_scale_norm = force_packing.v_p_scale_norm
+            force_weight = force_packing.force_weight
+            f_unit = force_packing.f_unit
+        else:
+            if dataset.F is None:
+                raise ValueError("has_forces=True requires dataset.F to be present.")
+            force_weight = float(config.fit.force_weight)
+            n_cart = int(dataset.F.shape[1] * 3)
+            eff_f_scale = compute_force_scale(dataset.F) if f_scale is None else float(f_scale)
+            v_p_scale_norm = (
+                compute_v_p_scale(
+                    dataset.p_min, dataset.p_max, dataset.V_min, dataset.V_max
+                )
+                / eff_f_scale
+            )
+            f_unit = (
+                float(eff_f_scale / np.sqrt(force_weight) * 1.0e3)
+                if force_weight > 0.0
+                else None
+            )
         force_spec = ForceSpec(
             n_feat=n_feat,
             n_cart=n_cart,
-            v_p_scale=tuple(float(v) for v in (v_p_scale / f_scale)),
+            v_p_scale=tuple(float(v) for v in v_p_scale_norm),
             force_weight=force_weight,
-        )
-        f_unit = (
-            float(f_scale / np.sqrt(force_weight) * 1.0e3)
-            if force_weight > 0.0
-            else None
         )
 
     _warn_ignored_rnc_fit_fields(config.fit)
@@ -527,52 +540,31 @@ def run_train(
     # F/f_scale is assembled inside PIPNNForceModel by folding 1/f_scale
     # into v_p_scale; dp/dxyz is the constant packed input.
     has_forces = dataset.F is not None
+    force_packing: Optional[ForcePacking] = None
 
     if has_forces:
-        if dataset.dp is None:
-            raise RuntimeError(
-                f"[FATAL] Dataset has forces but no 'dp.npy' in {config.data}. "
-                "Please re-run 'cqpes prepare' with the 'force' entry set."
-            )
-
-        force_weight = config.fit.force_weight
-
-        # RMS of the ab initio forces; also the conversion between the
-        # model's normalized force block and physical eV/Angstrom
-        f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
-
-        if f_scale < 1.0e-12:
-            f_scale = 1.0
-
-        n_cart = dataset.F.shape[1] * 3
-
-        fit_x = np.concatenate(
-            [
-                X,
-                dataset.dp[:, :, 1:].reshape((n_samples, -1)),
-            ],
-            axis=1,
+        force_packing = build_force_packing(
+            X_scaled=X,
+            y_scaled=y,
+            F=dataset.F,
+            dp=dataset.dp,
+            p_min=dataset.p_min,
+            p_max=dataset.p_max,
+            V_min=dataset.V_min,
+            V_max=dataset.V_max,
+            force_weight=config.fit.force_weight,
+            data_label=config.data,
         )
-
-        fit_y = np.concatenate(
-            [
-                y.reshape((-1, 1)),
-                np.sqrt(force_weight)
-                * dataset.F.reshape((n_samples, -1))
-                / f_scale,
-            ],
-            axis=1,
-        )
+        fit_x, fit_y = force_packing.fit_x, force_packing.fit_y
+        assert fit_y is not None
 
         print(
             f"  [{'FORCE':^10}] Force-aided fitting enabled | "
-            f"force_weight: {force_weight} | "
-            f"force RMS: {f_scale:.4f} eV/A | "
-            f"residuals per sample: {1 + n_cart}"
+            f"force_weight: {force_packing.force_weight} | "
+            f"force RMS: {force_packing.f_scale:.4f} eV/A | "
+            f"residuals per sample: {1 + force_packing.n_cart}"
         )
     else:
-        force_weight = config.fit.force_weight
-        f_scale = None
         fit_x, fit_y = X, y
 
     # 4. weighting -- a genuine weighted least-squares problem.
@@ -596,7 +588,7 @@ def run_train(
             workspace=workspace,
             has_forces=has_forces,
             input_dim=int(X.shape[1]),
-            f_scale=f_scale,
+            force_packing=force_packing,
             init_seed=init_seed,
         )
 
@@ -620,17 +612,14 @@ def run_train(
 
     # build network
     if has_forces:
+        assert force_packing is not None
         print(f"  [{'NETWORK':^10}] Constructing PIP-NN (forces + energy) with LM Optimizer...")
-
-        v_p_scale = (dataset.V_max - dataset.V_min) / (
-            dataset.p_max[1:] - dataset.p_min[1:]
-        )
 
         model = PIPNNForceModel(
             network=build_network(config, input_dim=X.shape[1], init_seed=init_seed),
-            n_cart=n_cart,
-            v_p_scale=v_p_scale / f_scale,
-            force_weight=force_weight,
+            n_cart=force_packing.n_cart,
+            v_p_scale=force_packing.v_p_scale_norm,
+            force_weight=force_packing.force_weight,
         )
 
         model.build(input_shape=(None, fit_x.shape[1]))
@@ -668,7 +657,8 @@ def run_train(
     ]
 
     if has_forces:
-        f_unit = f_scale / np.sqrt(force_weight) * 1.0e3  # meV/A per scaled unit
+        assert force_packing is not None and force_packing.f_unit is not None
+        f_unit = force_packing.f_unit  # meV/A per scaled unit
 
         metrics += [
             PhysicalResidualMetric((1, None), f_unit, "F_MAE(meV/A)"),

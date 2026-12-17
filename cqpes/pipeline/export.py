@@ -1,14 +1,16 @@
 import glob
 import json
 import os
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 import h5py
 import numpy as np
 
 from cqpes.types import TrainConfig
 from cqpes.utils.train import find_best_checkpoint
+from cqpes.utils.weights import load_arrays, save_keras_model_h5
 from cqpes.utils.workspace import ExperimentWorkspace
+
 _ACT_MAP = {
     "linear": 0,
     "tanh": 1,
@@ -17,8 +19,18 @@ _ACT_MAP = {
 }
 
 
-def _model2potfit(
-    model: Any,  # tf.keras.Model
+def _model_to_arrays(model: Any) -> list[np.ndarray]:
+    """Extract alternating ``[W0, b0, ...]`` from a Keras Sequential model."""
+    out: list[np.ndarray] = []
+    for layer in model.layers:
+        W, b = layer.get_weights()
+        out.extend([np.asarray(W, dtype=np.float64), np.asarray(b, dtype=np.float64)])
+    return out
+
+
+def _arrays2potfit(
+    arrays: Sequence[np.ndarray],
+    activation: str,
     output_dir: str,
     p_min: np.ndarray,
     p_max: np.ndarray,
@@ -28,34 +40,32 @@ def _model2potfit(
     weights_file = os.path.join(output_dir, "weights.txt")
     biases_file = os.path.join(output_dir, "biases.txt")
 
+    n_layers = len(arrays) // 2
+    input_dim = int(arrays[0].shape[0])
+    output_dim = int(arrays[-2].shape[1])
+    hidden_units = [int(arrays[2 * i].shape[1]) for i in range(n_layers - 1)]
+    total_params = sum(int(np.asarray(a).size) for a in arrays)
+
+    act_id = _ACT_MAP.get(activation)
+    if act_id is None:
+        raise ValueError(
+            f"Activation '{activation}' not supported for txt export."
+        )
+
     # weights.txt
     with open(weights_file, "w") as f:
         print(
-            f"{model.input_shape[1]:8d}"
-            f"{(len(model.layers) - 1):8d}"
-            f"{model.output_shape[1]:8d}",
+            f"{input_dim:8d}"
+            f"{(n_layers - 1):8d}"
+            f"{output_dim:8d}",
             file=f,
         )
 
-        for idx, layer in enumerate(model.layers):
-            if idx == (len(model.layers) - 1):
-                print("", file=f)
-
-                break
-
-            units = layer.get_config()["units"]
-
+        for units in hidden_units:
             print(f"{units:8d}", end="", file=f)
+        print("", file=f)
 
-        act_name = model.layers[0].get_config()["activation"]
-        act_id = _ACT_MAP.get(act_name)
-
-        if act_id is None:
-            raise ValueError(
-                f"Activation '{act_name}' not supported for txt export."
-            )
-
-        print(f"{act_id:8d}{model.count_params():8d}", file=f)
+        print(f"{act_id:8d}{total_params:8d}", file=f)
 
         pdela = 0.5 * (
             np.concatenate((p_max[1:], [V_max]))
@@ -77,38 +87,57 @@ def _model2potfit(
 
         print("", file=f)
 
-        for layer in model.layers:
-            W, _ = layer.get_weights()
-
+        for i in range(n_layers):
+            W = np.asarray(arrays[2 * i], dtype=np.float64)
             for w in W.T.flatten():
                 print(f"{w:40.20f}", file=f)
 
-    # bias.txt
+    # biases.txt
     with open(biases_file, "w") as f:
-        for layer in model.layers:
-            _, b = layer.get_weights()
-
+        for i in range(n_layers):
+            b = np.asarray(arrays[2 * i + 1], dtype=np.float64)
             for x in b:
                 print(f"{x:40.20f}", file=f)
 
     return weights_file, biases_file
 
-def _model2cpp_header(
-    model: Any, # tf.Keras.Model
+
+def _model2potfit(
+    model: Any,  # tf.keras.Model
     output_dir: str,
     p_min: np.ndarray,
     p_max: np.ndarray,
     V_min: float,
-    V_max: float
+    V_max: float,
+) -> tuple[str, str]:
+    act_name = model.layers[0].get_config()["activation"]
+    return _arrays2potfit(
+        _model_to_arrays(model),
+        activation=act_name,
+        output_dir=output_dir,
+        p_min=p_min,
+        p_max=p_max,
+        V_min=V_min,
+        V_max=V_max,
+    )
+
+
+def _arrays2cpp_header(
+    arrays: Sequence[np.ndarray],
+    output_dir: str,
+    p_min: np.ndarray,
+    p_max: np.ndarray,
+    V_min: float,
+    V_max: float,
 ) -> None:
     """Export NN weights/biases as .inc files for Eigen comma-initializer."""
 
     def _write_inc(name: str, values: np.ndarray) -> str:
         path = os.path.join(output_dir, f"{name}.inc")
-        with open(path, 'w') as f:
+        with open(path, "w") as f:
             for i, v in enumerate(values):
-                comma = ',' if i < len(values) - 1 else ''
-                f.write(f'  {v:.20e}{comma}\n')
+                comma = "," if i < len(values) - 1 else ""
+                f.write(f"  {v:.20e}{comma}\n")
         return path
 
     pdela = 0.5 * (
@@ -121,20 +150,39 @@ def _model2cpp_header(
         + np.concatenate((p_min[1:], [V_min]))
     )
 
-    _write_inc('pdel', pdela)
-    _write_inc('pavg', pavga)
+    _write_inc("pdel", pdela)
+    _write_inc("pavg", pavga)
 
-    for idx, layer in enumerate(model.layers):
-        W, b = layer.get_weights()
+    n_layers = len(arrays) // 2
+    for idx in range(n_layers):
+        W = np.asarray(arrays[2 * idx], dtype=np.float64)
+        b = np.asarray(arrays[2 * idx + 1], dtype=np.float64)
 
-        _write_inc(f'w{idx + 1}', W.T.flatten())
-        _write_inc(f'b{idx + 1}', b)
-
-    return
+        _write_inc(f"w{idx + 1}", W.T.flatten())
+        _write_inc(f"b{idx + 1}", b)
 
 
-def _model2keras(
+def _model2cpp_header(
     model: Any,  # tf.keras.Model
+    output_dir: str,
+    p_min: np.ndarray,
+    p_max: np.ndarray,
+    V_min: float,
+    V_max: float,
+) -> None:
+    _arrays2cpp_header(
+        _model_to_arrays(model),
+        output_dir=output_dir,
+        p_min=p_min,
+        p_max=p_max,
+        V_min=V_min,
+        V_max=V_max,
+    )
+
+
+def _arrays2keras_h5(
+    arrays: Sequence[np.ndarray],
+    activation: str,
     output_dir: str,
     alpha: float,
     ref_energy: float,
@@ -145,10 +193,10 @@ def _model2keras(
 ) -> str:
     h5_path = os.path.join(output_dir, "model.h5")
 
-    # save keras weights
-    model.save(h5_path)
+    # write full Keras-2 Sequential HDF5 directly via h5py (TF-free)
+    save_keras_model_h5(h5_path, arrays, activation=activation)
 
-    # save phys
+    # attach physical metadata
     with h5py.File(h5_path, "a") as f:
         g = f.require_group("phys_metadata")
 
@@ -167,8 +215,33 @@ def _model2keras(
     return h5_path
 
 
-def _model2jaxpip(
+def _model2keras(
     model: Any,  # tf.keras.Model
+    output_dir: str,
+    alpha: float,
+    ref_energy: float,
+    p_min: np.ndarray,
+    p_max: np.ndarray,
+    V_min: float,
+    V_max: float,
+) -> str:
+    act_name = model.layers[0].get_config()["activation"]
+    return _arrays2keras_h5(
+        _model_to_arrays(model),
+        activation=act_name,
+        output_dir=output_dir,
+        alpha=alpha,
+        ref_energy=ref_energy,
+        p_min=p_min,
+        p_max=p_max,
+        V_min=V_min,
+        V_max=V_max,
+    )
+
+
+def _arrays2jaxpip(
+    arrays: Sequence[np.ndarray],
+    activation: str,
     basis_file: str,
     output_dir: str,
     alpha: float,
@@ -195,13 +268,14 @@ def _model2jaxpip(
         dtype=jnp.float64,
     )
 
-    hidden_units = [layer.units for layer in model.layers[:-1]]
+    n_layers = len(arrays) // 2
+    hidden_units = [int(arrays[2 * i].shape[1]) for i in range(n_layers - 1)]
 
     skeleton = PolynomialNeuralNetwork(
         descriptor=descriptor,
         hidden_layers=hidden_units,
         key=jax.random.PRNGKey(114514),
-        activation=model.layers[0].get_config()["activation"],
+        activation=activation,
     )
 
     new_model = skeleton
@@ -213,9 +287,10 @@ def _model2jaxpip(
     ]
 
     for k_idx, eqx_idx in enumerate(linear_indices):
-        W_keras, b_keras = model.layers[k_idx].get_weights()
+        W_keras = np.asarray(arrays[2 * k_idx], dtype=np.float64)
+        b_keras = np.asarray(arrays[2 * k_idx + 1], dtype=np.float64)
 
-        # NOTE: Transpose required
+        # NOTE: Transpose required (Keras (in, out) -> Equinox (out, in))
         W_jax = jnp.array(W_keras.T, dtype=jnp.float64)
         b_jax = jnp.array(b_keras, dtype=jnp.float64)
 
@@ -247,18 +322,34 @@ def _model2jaxpip(
     return eqx_path
 
 
+def _model2jaxpip(
+    model: Any,  # tf.keras.Model
+    basis_file: str,
+    output_dir: str,
+    alpha: float,
+    p_min: np.ndarray,
+    p_max: np.ndarray,
+    V_min: float,
+    V_max: float,
+) -> str:
+    act_name = model.layers[0].get_config()["activation"]
+    return _arrays2jaxpip(
+        _model_to_arrays(model),
+        activation=act_name,
+        basis_file=basis_file,
+        output_dir=output_dir,
+        alpha=alpha,
+        p_min=p_min,
+        p_max=p_max,
+        V_min=V_min,
+        V_max=V_max,
+    )
+
+
 def run_export(
     workdir_path: str,
     export_type: Literal["h5", "potfit", "jaxpip", "cpp_header"],
 ) -> None:
-    # lazy import
-    from cqpes._env import _setup_tensorflow
-
-    _setup_tensorflow()
-
-
-    from cqpes.utils.model import PIPNNForceModel, build_network
-
     # 1. existing workspace
     workspace = ExperimentWorkspace.from_existing(workdir_path)
     config_path = os.path.join(workspace.path, "train.json")
@@ -268,8 +359,11 @@ def run_export(
     train_config = TrainConfig.from_json(config_path, strict_rnc=False)
 
     # find jaxpip basis
+    basis_file = None
     if export_type == "jaxpip":
-        json_files = glob.glob(os.path.join(train_config.data, "*.json.gz"))
+        json_files = glob.glob(os.path.join(workspace.path, "*.json.gz"))
+        if not json_files:
+            json_files = glob.glob(os.path.join(train_config.data, "*.json.gz"))
 
         if len(json_files) == 0:
             raise RuntimeError("Error: No JaxPIP basis json found")
@@ -280,7 +374,7 @@ def run_export(
                 f"Error: Multiple JaxPIP basis json found: {json_files}"
             )
 
-    # 3. load morse range parameter &  scale factor
+    # 3. load morse range parameter & scale factor
     alpha = np.load(os.path.join(workspace.path, "alpha.npy")).item()
     ref_energy = np.load(os.path.join(workspace.path, "ref_energy.npy")).item()
 
@@ -292,47 +386,22 @@ def run_export(
     for k in ["V_min", "V_max"]:
         phys_dict[k] = phys_dict[k].item()
 
-    # 4. auto detect checkpoint
+    # 4. auto detect checkpoint & load weights directly via h5py (TF-free)
     best_ckpt_path, _ = find_best_checkpoint(workspace.path)
+    arrays = load_arrays(best_ckpt_path)
 
-    # 5. build model
     input_dim = len(phys_dict["p_min"]) - 1
-    model = build_network(train_config, input_dim=input_dim)
-
-    # force-trained checkpoints store weights under PIPNNForceModel; the
-    # wrapper must mirror that nesting so the checkpoint matches by name
-    force_npy = os.path.join(workspace.path, "force.npy")
-
-    if os.path.exists(force_npy):
-        F = np.load(force_npy)
-        n_cart = F.shape[1] * 3
-
-        v_p_scale = (
-            phys_dict["V_max"] - phys_dict["V_min"]
-        ) / (phys_dict["p_max"][1:] - phys_dict["p_min"][1:])
-
-        eval_model = PIPNNForceModel(
-            network=model,
-            n_cart=n_cart,
-            v_p_scale=v_p_scale,
-            force_weight=train_config.fit.force_weight,
+    if int(arrays[0].shape[0]) != input_dim:
+        raise ValueError(
+            f"Checkpoint input dim {arrays[0].shape[0]} != expected {input_dim} "
+            f"from p_min.npy in {workspace.path}"
         )
-    else:
-        eval_model = model
 
-    from cqpes.utils.weights import load_weights_into
+    n_layers = len(arrays) // 2
+    hidden_units = [int(arrays[2 * i].shape[1]) for i in range(n_layers - 1)]
+    activation = str(train_config.network.activation)
 
-    model_wrapper = load_weights_into(
-        eval_model,
-        best_ckpt_path,
-        input_shape=(
-            (1, input_dim + n_cart * input_dim)
-            if eval_model is not model
-            else (1, input_dim)
-        ),
-    )
-
-    # 6. export
+    # 5. export
     if export_type == "cpp_header":
         export_dir = workspace.get_subpath("cpp_header")
     else:
@@ -340,8 +409,9 @@ def run_export(
     os.makedirs(export_dir, exist_ok=True)
 
     if export_type == "h5":
-        model_h5 = _model2keras(
-            model,
+        model_h5 = _arrays2keras_h5(
+            arrays,
+            activation=activation,
             output_dir=export_dir,
             alpha=alpha,
             ref_energy=ref_energy,
@@ -349,13 +419,14 @@ def run_export(
         )
 
         print(
-            f"  [{'H5':^10}] Saved pure Keras model to: "
+            f"  [{'H5':^10}] Saved Keras-compatible HDF5 model to: "
             f"{os.path.basename(model_h5)}"
         )
     elif export_type == "potfit":
-        weights_path, biases_path = _model2potfit(
-            model,
-            export_dir,
+        weights_path, biases_path = _arrays2potfit(
+            arrays,
+            activation=activation,
+            output_dir=export_dir,
             **phys_dict,
         )
 
@@ -365,8 +436,10 @@ def run_export(
             f"{os.path.basename(biases_path)}"
         )
     elif export_type == "jaxpip":
-        model_eqx = _model2jaxpip(
-            model,
+        assert basis_file is not None
+        model_eqx = _arrays2jaxpip(
+            arrays,
+            activation=activation,
             basis_file=basis_file,
             output_dir=export_dir,
             alpha=alpha,
@@ -378,9 +451,9 @@ def run_export(
             f"{os.path.basename(model_eqx)}"
         )
     elif export_type == "cpp_header":
-        _model2cpp_header(
-            model,
-            export_dir,
+        _arrays2cpp_header(
+            arrays,
+            output_dir=export_dir,
             **phys_dict,
         )
         print(
@@ -388,10 +461,7 @@ def run_export(
             f"{export_dir}"
         )
 
-
     meta_path = os.path.join(export_dir, "model_info.json")
-
-    hidden_units = [layer.units for layer in model.layers[:-1]]
 
     with open(meta_path, "w") as f:
         json.dump(
@@ -399,9 +469,9 @@ def run_export(
                 "alpha": alpha,
                 "ref_energy": ref_energy,
                 "decay_kernel": "morse",  # TODO: reciprocal
-                "feature_dim": model.input_shape[1],
+                "feature_dim": input_dim,
                 "hidden_layers": hidden_units,
-                "activation": model.layers[0].get_config()["activation"],
+                "activation": activation,
             },
             f,
             indent=4,

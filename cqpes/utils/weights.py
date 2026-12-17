@@ -38,6 +38,7 @@ written by Keras load through :func:`load_arrays`, and files written by
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from typing import Any, List, Optional, Sequence
@@ -46,6 +47,7 @@ import numpy as np
 
 __all__ = [
     "save_arrays",
+    "save_keras_model_h5",
     "load_arrays",
     "layer_names",
     "keras2",
@@ -140,38 +142,180 @@ def save_arrays(
     return path
 
 
-def load_arrays(path: str) -> List[np.ndarray]:
-    """Read a Keras-2 weights file as a flat ``[W0, b0, W1, b1, ...]`` list.
+def _decode_attr_str(val: Any) -> str:
+    return val.decode("utf-8") if isinstance(val, (bytes, bytearray)) else str(val)
 
-    Works on files written by Keras (any CQPES release, energy-only or
-    force-wrapped) and by :func:`save_arrays`.  The number of variables per
-    layer is not assumed -- every dataset under ``vars`` is returned in its
-    numeric order.
+
+def save_keras_model_h5(
+    path: str,
+    arrays: Sequence[np.ndarray],
+    activation: str,
+    *,
+    keras_version: str = "2.18.0",
+) -> str:
+    """Write a full Keras-2 Sequential Dense ``model.h5`` without importing TF.
+
+    The resulting file matches ``tf_keras.Model.save(..., save_format='h5')``:
+    it loads directly via :func:`load_arrays` (no TensorFlow) AND remains 100%
+    loadable by ``tf.keras.models.load_model`` for legacy external interfaces.
+    """
+    import h5py
+
+    arrays = [np.asarray(a, dtype=np.float64) for a in arrays]
+
+    if len(arrays) == 0 or len(arrays) % 2:
+        raise ValueError(
+            f"expected non-empty kernel/bias pairs, got {len(arrays)} arrays"
+        )
+
+    n_layers = len(arrays) // 2
+    names = layer_names(n_layers)
+    input_dim = int(arrays[0].shape[0])
+
+    config_layers: List[dict] = [
+        {
+            "class_name": "InputLayer",
+            "config": {
+                "batch_input_shape": [None, input_dim],
+                "dtype": "float64",
+                "sparse": False,
+                "ragged": False,
+                "name": "input_1",
+            },
+        }
+    ]
+    for i, name in enumerate(names):
+        units = int(arrays[2 * i].shape[1])
+        act = "linear" if i == n_layers - 1 else str(activation)
+        config_layers.append(
+            {
+                "class_name": "Dense",
+                "config": {
+                    "name": name,
+                    "trainable": True,
+                    "dtype": "float64",
+                    "units": units,
+                    "activation": act,
+                    "use_bias": True,
+                    "kernel_initializer": {
+                        "module": "keras.initializers",
+                        "class_name": "GlorotUniform",
+                        "config": {"seed": None},
+                        "registered_name": None,
+                    },
+                    "bias_initializer": {
+                        "module": "keras.initializers",
+                        "class_name": "Zeros",
+                        "config": {},
+                        "registered_name": None,
+                    },
+                    "kernel_regularizer": None,
+                    "bias_regularizer": None,
+                    "activity_regularizer": None,
+                    "kernel_constraint": None,
+                    "bias_constraint": None,
+                },
+            }
+        )
+
+    model_config = {
+        "class_name": "Sequential",
+        "config": {
+            "name": "sequential",
+            "layers": config_layers,
+        },
+    }
+
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+
+    with h5py.File(path, "w") as handle:
+        handle.attrs["backend"] = "tensorflow"
+        handle.attrs["keras_version"] = keras_version
+        handle.attrs["model_config"] = json.dumps(model_config)
+
+        mw = handle.create_group("model_weights")
+        mw.attrs["backend"] = "tensorflow"
+        mw.attrs["keras_version"] = keras_version
+        mw.attrs["layer_names"] = np.asarray(
+            [n.encode("utf-8") for n in names], dtype="S"
+        )
+
+        for i, name in enumerate(names):
+            lg = mw.create_group(name)
+            w_names = [f"{name}/kernel:0", f"{name}/bias:0"]
+            lg.attrs["weight_names"] = np.asarray(
+                [wn.encode("utf-8") for wn in w_names], dtype="S"
+            )
+            inner = lg.create_group(name)
+            inner.create_dataset("kernel:0", data=arrays[2 * i])
+            inner.create_dataset("bias:0", data=arrays[2 * i + 1])
+
+        tl = mw.create_group("top_level_model_weights")
+        tl.attrs["weight_names"] = np.asarray([], dtype="S")
+
+    return path
+
+
+def load_arrays(path: str) -> List[np.ndarray]:
+    """Read a Keras-2 weights or full-model ``.h5`` file as ``[W0, b0, ...]``.
+
+    Works without importing TensorFlow on:
+      * ``*.weights.h5`` written by Keras ``save_weights`` or :func:`save_arrays`
+        (both energy-only ``model/layers`` and force-wrapped ``model/network/layers``);
+      * full ``model.h5`` files written by Keras ``model.save`` or
+        :func:`save_keras_model_h5` (``model_weights/<layer>/...``).
     """
     import h5py
 
     with h5py.File(path, "r") as handle:
-        if "model/layers" in handle:
-            layers = handle["model/layers"]
-        elif "model/network/layers" in handle:
-            layers = handle["model/network/layers"]
-        else:
-            raise ValueError(
-                f"{path}: not a Keras weights file (no 'model/layers' or "
-                "'model/network/layers' group)"
+        if "model/layers" in handle or "model/network/layers" in handle:
+            layers = (
+                handle["model/layers"]
+                if "model/layers" in handle
+                else handle["model/network/layers"]
             )
+            names = sorted(layers.keys(), key=_layer_sort_key)
+            out: List[np.ndarray] = []
 
-        names = sorted(layers.keys(), key=_layer_sort_key)
-        out: List[np.ndarray] = []
+            for name in names:
+                variables = layers[name]["vars"]
+                order = sorted(variables.keys(), key=lambda k: int(k))
 
-        for name in names:
-            variables = layers[name]["vars"]
-            order = sorted(variables.keys(), key=lambda k: int(k))
+                for key in order:
+                    out.append(np.asarray(variables[key]))
 
-            for key in order:
-                out.append(np.asarray(variables[key]))
+            return out
 
-    return out
+        if "model_weights" in handle:
+            mw = handle["model_weights"]
+            if "layer_names" in mw.attrs:
+                l_names = [_decode_attr_str(n) for n in mw.attrs["layer_names"]]
+            else:
+                l_names = sorted(
+                    (k for k in mw.keys() if k != "top_level_model_weights"),
+                    key=_layer_sort_key,
+                )
+
+            out = []
+            for lname in l_names:
+                lg = mw[lname]
+                raw_wnames = lg.attrs.get("weight_names", ())
+                wnames = [_decode_attr_str(w) for w in raw_wnames]
+                if not wnames:
+                    continue
+                for wname in wnames:
+                    out.append(np.asarray(lg[wname]))
+
+            if not out:
+                raise ValueError(f"{path}: 'model_weights' group contains no weights")
+            return out
+
+        raise ValueError(
+            f"{path}: not a Keras weights or model file (no 'model/layers', "
+            "'model/network/layers', or 'model_weights' group)"
+        )
 
 
 # --------------------------------------------------------------------------- #
