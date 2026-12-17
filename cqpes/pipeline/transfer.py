@@ -692,6 +692,7 @@ def _build_transfer_data(
         p_max=np.asarray(p_max, dtype=np.float64),
         V_min=float(V_min),
         V_max=float(V_max),
+        seed=source.seed,
     )
 
 
@@ -788,16 +789,15 @@ def _run_transfer_rnc(
     before: Dict[str, float],
     has_forces: bool,
     weighting: Optional[str],
+    split_seed: Optional[int] = None,
 ) -> None:
     """Transfer learning with the JAX RNC engine (``"rnc-lm"`` block)."""
-    if has_forces:
-        raise NotImplementedError(
-            "The RNC-LM engine does not support force-aided transfer learning "
-            "yet (force head is backlog).  Use the 'lm' engine for force data."
-        )
-
+    from cqpes.pipeline.train import _warn_ignored_rnc_fit_fields
     from cqpes.rnc import functional as F
+    from cqpes.rnc.spec import ForceSpec
     from cqpes.rnc.trainer import TrainingSession
+
+    _warn_ignored_rnc_fit_fields(config.fit)
 
     freeze = _freeze_mask(spec, opts.unfreeze_last)
     trainable_layers = _layer_summary(spec, opts.unfreeze_last)
@@ -806,39 +806,102 @@ def _run_transfer_rnc(
     print(f"  [{'FREEZE':^10}] {', '.join(trainable_layers)}")
     print(f"  [{'FREEZE':^10}] trainable parameters: {n_trainable}")
 
+    force_spec = None
+    f_unit = None
+    if has_forces:
+        if dataset.dp is None:
+            raise RuntimeError(
+                f"High-level data set '{config.data}' has forces but no dp.npy. "
+                "Re-run 'cqpes prepare' with the 'force' entry."
+            )
+
+        f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
+        if f_scale < 1.0e-12:
+            f_scale = 1.0
+
+        n_cart = int(dataset.F.shape[1] * 3)
+        force_weight = float(opts.force_weight)
+        fit_x = np.concatenate(
+            [
+                X,
+                dataset.dp[:, :, 1:].reshape((dataset.n_samples, -1)),
+            ],
+            axis=1,
+        )
+        fit_y = np.concatenate(
+            [
+                y.reshape((-1, 1)),
+                np.sqrt(force_weight)
+                * dataset.F.reshape((dataset.n_samples, -1))
+                / f_scale,
+            ],
+            axis=1,
+        )
+        v_p_scale = (float(dataset.V_max) - float(dataset.V_min)) / (
+            dataset.p_max[1:] - dataset.p_min[1:]
+        )
+        force_spec = ForceSpec(
+            n_feat=int(X.shape[1]),
+            n_cart=n_cart,
+            v_p_scale=tuple(float(v) for v in (v_p_scale / f_scale)),
+            force_weight=force_weight,
+        )
+        f_unit = (
+            float(f_scale / np.sqrt(force_weight) * 1.0e3)
+            if force_weight > 0.0
+            else None
+        )
+        print(
+            f"  [{'FORCE':^10}] Force-aided TL | force_weight={force_weight:g} | "
+            f"F_rms={f_scale:.4f} eV/A"
+        )
+    else:
+        fit_x, fit_y = X, y
+
     print(
         f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
         f"accept={config.rnc_lm.accept})"
     )
 
+    child_fit = FitConfig(
+        lr=config.fit.lr,
+        epoch=config.fit.epoch,
+        batch_size=config.fit.batch_size,
+        patience=config.fit.patience,
+        force_weight=float(opts.force_weight) if has_forces else config.fit.force_weight,
+    )
     child_train_config = TrainConfig(
         data=data_out,
         workdir=workspace.path,
         network=parent.network,
-        fit=config.fit,
+        fit=child_fit,
         lm=None,
         rnc_lm=config.rnc_lm,
         split=config.split,
+        split_seed=split_seed,
     )
     workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
 
     s_v = (float(dataset.V_max) - float(dataset.V_min)) / 2.0
+    n_residuals_per_sample = (1 + force_spec.n_cart) if force_spec is not None else 1
 
     session = TrainingSession(
         spec,
-        X,
-        y,
+        fit_x,
+        fit_y,
         train_idx=subset_idx_map["train"],
         valid_idx=subset_idx_map["valid"],
         test_idx=subset_idx_map["test"],
         sample_weight=weights,
-        cfg=config.rnc_lm.to_minimize(),
+        cfg=config.rnc_lm.to_minimize(n_residuals_per_sample=n_residuals_per_sample),
         workdir=workspace.path,
         epochs=config.fit.epoch,
         patience=config.fit.patience,
         e_unit=s_v * 1e3,
         train_config=child_train_config,
         freeze=freeze,
+        force_spec=force_spec,
+        f_unit=f_unit,
     )
     result = session.run(params={k: np.asarray(v) for k, v in params.items()})
 
@@ -920,8 +983,9 @@ def run_transfer(
         _evaluate_weights,
         _load_weighting_func,
         _normalise_weights_per_split,
-        _resolve_split_seed,
+        _resolve_split_seed_with_source,
         _save_indices,
+        _save_seeds,
     )
 
     opts = config.transfer
@@ -1037,13 +1101,24 @@ def run_transfer(
     data_out = os.path.join(workspace.path, "transfer_data")
     dataset.to_dir(data_out)
 
-    split_seed = _resolve_split_seed()
+    split_seed, split_seed_source = _resolve_split_seed_with_source(
+        config_seed=config.split_seed,
+        data_seed=source.seed,
+    )
     subset_idx_map = _split_indices(dataset.n_samples, config.split, seed=split_seed)
     _save_indices(subset_idx_map, workspace.path)
+    _save_seeds(
+        workspace.path,
+        split_seed=split_seed,
+        split_seed_source=split_seed_source,
+        init_seed=None,
+        init_seed_source="parent",
+    )
     print(
         f"  [{'SPLIT':^10}] train/valid/test = "
         f"{len(subset_idx_map['train'])}/{len(subset_idx_map['valid'])}/"
-        f"{len(subset_idx_map['test'])} | seed={_describe_split_seed(split_seed)}"
+        f"{len(subset_idx_map['test'])} | "
+        f"seed={_describe_split_seed(split_seed, split_seed_source)}"
     )
 
     # carry the PIP basis / MSA engine so that cqpes export/predict can work
@@ -1097,6 +1172,7 @@ def run_transfer(
             before=before,
             has_forces=has_forces,
             weighting=weighting,
+            split_seed=split_seed,
         )
 
         return
@@ -1243,6 +1319,7 @@ def run_transfer(
         fit=config.fit,
         lm=lm_cfg,
         split=config.split,
+        split_seed=split_seed,
     )
     workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
 

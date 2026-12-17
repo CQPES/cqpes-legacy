@@ -1,3 +1,6 @@
+from typing import Optional
+
+import numpy as np
 import tensorflow as tf
 
 from cqpes.types.train import TrainConfig
@@ -6,19 +9,46 @@ from cqpes.types.train import TrainConfig
 def build_network(
     config: TrainConfig,
     input_dim: int,
+    init_seed: Optional[int] = None,
 ) -> tf.keras.Model:
     model = tf.keras.Sequential()
     model.add(tf.keras.Input(shape=(input_dim,)))
 
-    for num_units in config.network.layers:
+    n_dense = len(config.network.layers) + 1
+    if init_seed is not None:
+        layer_seeds = [
+            int(s.generate_state(1, dtype=np.uint32)[0])
+            for s in np.random.SeedSequence(int(init_seed)).spawn(n_dense)
+        ]
+    else:
+        layer_seeds = [None] * n_dense
+
+    for num_units, lseed in zip(config.network.layers, layer_seeds[:-1]):
+        initializer = (
+            tf.keras.initializers.GlorotUniform(seed=lseed)
+            if lseed is not None
+            else "glorot_uniform"
+        )
         model.add(
             tf.keras.layers.Dense(
                 units=num_units,
                 activation=config.network.activation,
+                kernel_initializer=initializer,
             )
         )
 
-    model.add(tf.keras.layers.Dense(units=1, activation="linear"))
+    out_init = (
+        tf.keras.initializers.GlorotUniform(seed=layer_seeds[-1])
+        if layer_seeds[-1] is not None
+        else "glorot_uniform"
+    )
+    model.add(
+        tf.keras.layers.Dense(
+            units=1,
+            activation="linear",
+            kernel_initializer=out_init,
+        )
+    )
 
     return model
 
@@ -34,7 +64,7 @@ def _activation_grad(activation, h):
         return h * (1.0 - h)
 
     if name in ("isru", "_isru"):
-        return (1.0 - h * h) ** 2
+        return (1.0 - h * h) ** 1.5
 
     raise ValueError(
         f"Activation '{name}' does not support analytic input gradients."

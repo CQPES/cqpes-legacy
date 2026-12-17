@@ -35,7 +35,7 @@ from __future__ import annotations
 import numbers
 import warnings
 from dataclasses import asdict, dataclass, fields
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .controller import ControllerConfig
@@ -47,9 +47,45 @@ __all__ = [
     "REMOVED",
     "UNSUPPORTED",
     "CAP_INDEX_NOTE",
+    "DEFAULT_GN_TARGET_ROWS",
     "gates_anything",
     "normalise_caps",
+    "resolve_gn_chunk",
 ]
+
+#: target residual rows per Gauss-Newton accumulation chunk when `gn_chunk="auto"`
+DEFAULT_GN_TARGET_ROWS: int = 2048
+
+
+def resolve_gn_chunk(
+    gn_chunk: Optional[Union[int, str]],
+    n_residuals_per_sample: int = 1,
+) -> Optional[int]:
+    """Resolve ``gn_chunk`` to a concrete per-sample chunk size (or ``None``).
+
+    * ``"auto"`` -> ``max(1, DEFAULT_GN_TARGET_ROWS // n_residuals_per_sample)``
+      (2048 samples for energy-only; scales down automatically when forces add
+      ``3 * N_atoms`` residuals per sample so memory stays bounded);
+    * positive ``int`` -> used verbatim;
+    * ``None`` -> explicit full-batch Jacobian in memory.
+    """
+    if gn_chunk is None:
+        return None
+    if isinstance(gn_chunk, str):
+        if gn_chunk.strip().lower() == "auto":
+            rows_per_sample = max(1, int(n_residuals_per_sample))
+            return max(1, DEFAULT_GN_TARGET_ROWS // rows_per_sample)
+        raise ValueError(
+            f"gn_chunk must be 'auto', a positive integer, or None, got {gn_chunk!r}"
+        )
+    if isinstance(gn_chunk, bool) or not isinstance(gn_chunk, numbers.Integral):
+        raise ValueError(
+            f"gn_chunk must be 'auto', a positive integer, or None, got {gn_chunk!r}"
+        )
+    val = int(gn_chunk)
+    if val < 1:
+        raise ValueError("gn_chunk must be 'auto', a positive integer, or None")
+    return val
 
 #: legacy name -> canonical name (accepted with a DeprecationWarning)
 ALIASES: Dict[str, str] = {
@@ -204,7 +240,9 @@ class RNCConfig:
             step).
         t_guess_floor: lower bound of that prediction.
         lambda_floor: floor of the ``lambda / dec_factor`` branch.
-        lambda_hard_min: hard lower bound of ``lambda``.
+        lambda_hard_min: hard lower bound of ``lambda``; ``None`` (the default)
+            automatically tracks ``min(lambda_floor / 100, 1e-10)`` so tuning
+            ``lambda_floor`` never requires updating a second bound.
         lambda_max: upper bound; reaching it stops the fit.
         lam0: initial damping factor.
         adaptive_scaling: measure ``lambda`` in units of ``max(diag(J^T J))``.
@@ -212,8 +250,11 @@ class RNCConfig:
         gn_scale: multiplier of ``J^T J`` and the right-hand side; ``None``
             means ``1/M`` (objective ``1/2 mean(r^2)``), ``1.0`` means the
             paper's ``C = 1/2 ||r||^2``.
-        gn_chunk: batch size used when accumulating ``J^T J`` (``None``: one
-            pass, which keeps the whole Jacobian in memory).
+        gn_chunk: sample chunk size used when accumulating ``J^T J``.  ``"auto"``
+            (the default) targets ``2048`` residual rows per chunk (2048 samples
+            for energy-only, scaled down automatically for force-aided fits); a
+            positive integer sets the chunk size directly; ``None`` keeps the
+            whole Jacobian in memory.
         jit: compile the heavy part of an epoch (assembly + coefficient
             recursion + trial loss); several times faster.  It computes the
             same quantities as the eager path -- the same ``sigma``,
@@ -245,13 +286,13 @@ class RNCConfig:
     t_guess: str = "one"
     t_guess_floor: float = 0.05
     lambda_floor: float = 1e-8
-    lambda_hard_min: float = 1e-10
+    lambda_hard_min: Optional[float] = None
     lambda_max: float = 1e10
     lam0: float = 1e-3
     adaptive_scaling: bool = True
     fletcher: bool = False
     gn_scale: Optional[float] = None
-    gn_chunk: Optional[int] = None
+    gn_chunk: Optional[Union[int, str]] = "auto"
     jit: bool = True
     alpha_gn: Optional[Tuple[float, ...]] = None
 
@@ -298,6 +339,15 @@ class RNCConfig:
         if self.lam0 < 0.0:
             raise ValueError("lam0 must be non-negative")
 
+        if self.lambda_floor < 0.0:
+            raise ValueError(
+                f"lambda_floor must be non-negative, got {self.lambda_floor}"
+            )
+
+        if self.lambda_hard_min is None:
+            auto_hard_min = min(float(self.lambda_floor) / 100.0, 1e-10)
+            object.__setattr__(self, "lambda_hard_min", auto_hard_min)
+
         if not 0.0 <= self.lambda_hard_min <= self.lambda_floor <= self.lambda_max:
             raise ValueError(
                 "lambda bounds must satisfy 0 <= lambda_hard_min <= lambda_floor "
@@ -308,8 +358,22 @@ class RNCConfig:
         if self.gn_scale is not None and self.gn_scale <= 0.0:
             raise ValueError("gn_scale must be positive or None")
 
-        if self.gn_chunk is not None and int(self.gn_chunk) < 1:
-            raise ValueError("gn_chunk must be a positive integer or None")
+        if self.gn_chunk is not None:
+            if isinstance(self.gn_chunk, str):
+                if self.gn_chunk.strip().lower() != "auto":
+                    raise ValueError(
+                        "gn_chunk must be 'auto', a positive integer, or None, "
+                        f"got {self.gn_chunk!r}"
+                    )
+                object.__setattr__(self, "gn_chunk", "auto")
+            elif isinstance(self.gn_chunk, bool) or not isinstance(
+                self.gn_chunk, numbers.Integral
+            ) or int(self.gn_chunk) < 1:
+                raise ValueError(
+                    "gn_chunk must be 'auto', a positive integer, or None"
+                )
+            else:
+                object.__setattr__(self, "gn_chunk", int(self.gn_chunk))
 
         # normalise here (not in `from_dict`) so that direct construction, JSON
         # parsing and snapshots all produce the same table -- and so that a
@@ -371,7 +435,7 @@ class RNCConfig:
             lam_max=self.lambda_max,
         )
 
-    def to_minimize(self) -> "MinimizeConfig":
+    def to_minimize(self, n_residuals_per_sample: int = 1) -> "MinimizeConfig":
         from .driver import MinimizeConfig
 
         return MinimizeConfig(
@@ -382,7 +446,10 @@ class RNCConfig:
             adaptive_scaling=self.adaptive_scaling,
             scale=self.gn_scale,
             alpha_n=self.alpha_gn,
-            gn_chunk=self.gn_chunk,
+            gn_chunk=resolve_gn_chunk(
+                self.gn_chunk,
+                n_residuals_per_sample=n_residuals_per_sample,
+            ),
             jit=self.jit,
         )
 

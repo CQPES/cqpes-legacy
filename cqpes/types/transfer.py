@@ -119,6 +119,8 @@ class TransferConfig:
     rnc_lm: Optional[RNCConfig] = None
 
     split: List[float] = field(default_factory=lambda: [0.9, 0.05, 0.05])
+    # optional split seed (overridden by CQPES_TRAIN_SEED; falls back to data/seed.npy)
+    split_seed: Optional[int] = None
 
     # optional parent network override (otherwise read from parent train.json
     # or export/model_info.json)
@@ -154,6 +156,16 @@ class TransferConfig:
         if self.transfer.unfreeze_last <= 0:
             raise ValueError("transfer.unfreeze_last must be a positive integer.")
 
+        if self.split_seed is not None:
+            if (
+                isinstance(self.split_seed, bool)
+                or not isinstance(self.split_seed, int)
+                or self.split_seed < 0
+            ):
+                raise ValueError(
+                    f"split_seed must be a non-negative integer, got {self.split_seed!r}"
+                )
+
         if (self.lm is None) == (self.rnc_lm is None):
             raise ValueError(
                 "transfer.json must contain exactly one of 'lm' (classic "
@@ -174,6 +186,7 @@ class TransferConfig:
         with open(config_json, "r") as f:
             d: Dict[str, Any] = json.load(f)
 
+        has_lm_key = "lm" in d and d["lm"] is not None
         lm_raw = d.get("lm")
 
         if isinstance(lm_raw, dict) and not lm_raw:
@@ -183,7 +196,7 @@ class TransferConfig:
         # `cqpes.rnc`; nothing RNC-related ever reaches the classic TF path.
         rnc_raw = d.get("rnc-lm", d.get("rnc_lm"))
 
-        if isinstance(rnc_raw, dict) and not rnc_raw:
+        if isinstance(rnc_raw, dict) and not rnc_raw and has_lm_key:
             rnc_raw = None
 
         lm = LMConfig(**_filter_kwargs(LMConfig, lm_raw)) if lm_raw else None
@@ -223,5 +236,6 @@ class TransferConfig:
             lm=lm,
             rnc_lm=rnc_lm,
             split=d.get("split", [0.9, 0.05, 0.05]),
+            split_seed=d.get("split_seed"),
             network=network,
         )

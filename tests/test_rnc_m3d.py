@@ -3,7 +3,7 @@
 Two things are pinned here:
 
 * ``_run_rnc_engine`` really drives ``cqpes.rnc`` (checkpoints / idx / log in the
-  workspace) and refuses the force path instead of silently ignoring it;
+  workspace) for both energy-only and force-aided fits;
 * the ``rnc-lm`` config **does not leak into the old implementation**: the
   classic engine (``cqpes.lm``) is not even imported on the RNC path, which is
   checked in a subprocess (other tests in the same process import TensorFlow,
@@ -121,24 +121,54 @@ class RunRncEngineTest(unittest.TestCase):
             for legacy in ("fd_h_rel", "alpha_ga", "lambda_min", "step_control"):
                 self.assertNotIn(legacy, dumped["rnc_lm"])
 
-    def test_force_data_is_refused(self):
+    def test_force_data_trains_and_saves_wrapped_checkpoint(self):
+        import h5py
+
         with tempfile.TemporaryDirectory() as tmp:
-            config = _train_config(tmp)
-            dataset, x, y = _fake_dataset(40)
+            config = _train_config(tmp, order=2, epochs=2)
+            os.makedirs(config.workdir, exist_ok=True)
+            rng = np.random.default_rng(7)
+            n_rows, n_feat, n_atoms = 40, 5, 3
+            n_cart = n_atoms * 3
+            x = rng.normal(size=(n_rows, n_feat))
+            dp = rng.normal(scale=0.3, size=(n_rows, n_cart, n_feat))
+            y_e = 0.4 * np.tanh(x[:, :1])
+            f_true = rng.normal(scale=0.2, size=(n_rows, n_atoms, 3))
+            f_scale = float(np.sqrt(np.mean(np.square(f_true))))
 
-            with self.assertRaises(NotImplementedError) as ctx:
-                _run_rnc_engine(
-                    config=config,
-                    dataset=dataset,
-                    fit_x=x,
-                    fit_y=y,
-                    weights=np.ones(len(x)),
-                    subset_idx_map=_split(len(x)),
-                    workspace=SimpleNamespace(path=tmp),
-                    has_forces=True,
-                )
+            fit_x = np.concatenate([x, dp.reshape(n_rows, -1)], axis=1)
+            fit_y = np.concatenate([y_e, f_true.reshape(n_rows, -1) / f_scale], axis=1)
+            dataset = SimpleNamespace(
+                V_min=-1.0,
+                V_max=1.0,
+                p_min=np.zeros(n_feat + 1),
+                p_max=np.ones(n_feat + 1) * 2.0,
+                F=f_true,
+            )
 
-            self.assertIn("force", str(ctx.exception))
+            result = _run_rnc_engine(
+                config=config,
+                dataset=dataset,
+                fit_x=fit_x,
+                fit_y=fit_y,
+                weights=np.ones(n_rows),
+                subset_idx_map=_split(n_rows),
+                workspace=SimpleNamespace(path=config.workdir),
+                has_forces=True,
+                input_dim=n_feat,
+                f_scale=f_scale,
+            )
+
+            self.assertEqual(len(result.logs), 2)
+            self.assertGreaterEqual(len(result.checkpoints), 1)
+            with h5py.File(result.checkpoints[-1], "r") as h5:
+                self.assertIn("model/network/layers", h5)
+
+            with open(os.path.join(config.workdir, "log", "metrics.jsonl")) as f:
+                rows = [json.loads(line) for line in f]
+            self.assertIn("F_RMSE(meV/A)", rows[0])
+            self.assertIn("val_F_RMSE(meV/A)", rows[0])
+            self.assertAlmostEqual(rows[0]["loss"], 0.5 * rows[0]["wmse"], places=14)
 
 
 class NoLeakIntoLegacyEngineTest(unittest.TestCase):

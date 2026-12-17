@@ -134,6 +134,7 @@ def assemble(
     sample_weight: Optional[jax.Array] = None,
     scale: Optional[float] = None,
     chunk_size: Optional[int] = None,
+    force_spec=None,
 ) -> NormalEquations:
     """Assemble ``(J^T J, J^T r)`` for the weighted residual of ``spec``.
 
@@ -144,37 +145,95 @@ def assemble(
             from :func:`cqpes.rnc.functional.normalise_sample_weight`.
         scale: multiplier for ``JJ``/``rhs``; defaults to ``1/len(r)``.
         chunk_size: split the batch into chunks of this many samples and
-            accumulate ``J^T J`` / ``J^T r`` (bounds the peak Jacobian memory;
-            each chunk re-runs the forward/backward pass).
+            stream-accumulate ``J^T J`` / ``J^T r`` via ``jax.lax.scan`` so the
+            full ``(M, N)`` Jacobian is never materialized in memory.
+        force_spec: optional :class:`cqpes.rnc.spec.ForceSpec` for packed
+            energy+force residuals.
     """
     from .functional import residual_grad
 
     J_out: Optional[jax.Array] = None
 
     if chunk_size is None:
-        r, J = residual_grad(params, spec, x, y, sample_weight)
+        r, J = residual_grad(
+            params, spec, x, y, sample_weight, force_spec=force_spec
+        )
         r = jnp.reshape(r, (-1,))
         J_out = J
+        s = 1.0 / float(r.shape[0]) if scale is None else float(scale)
+        JJ, rhs = normal_equations(J, r, s)
     else:
         batch = int(x.shape[0])
-        # static chunking: batch shapes are static under jit anyway
-        r_chunks: List[jax.Array] = []
-        J_chunks: List[jax.Array] = []
+        n_params = spec.n_params
+        n_full = batch // chunk_size
+        rem = batch - n_full * chunk_size
+        JJ_acc = jnp.zeros((n_params, n_params), dtype=spec.dtype)
+        rhs_acc = jnp.zeros((n_params,), dtype=spec.dtype)
+        r_parts: List[jax.Array] = []
 
-        for start in range(0, batch, chunk_size):
-            stop = min(start + chunk_size, batch)
-            sw = None if sample_weight is None else sample_weight[start:stop]
-            r_c, J_c = residual_grad(
-                params, spec, x[start:stop], y[start:stop], sw
+        if n_full > 0:
+            x_blocks = jnp.reshape(
+                x[: n_full * chunk_size], (n_full, chunk_size) + x.shape[1:]
             )
-            r_chunks.append(jnp.reshape(r_c, (-1,)))
-            J_chunks.append(J_c)
+            y_blocks = jnp.reshape(
+                y[: n_full * chunk_size], (n_full, chunk_size) + y.shape[1:]
+            )
+            if sample_weight is None:
 
-        r = jnp.concatenate(r_chunks)
-        J = jnp.concatenate(J_chunks, axis=0)
+                def _scan_body(carry, block):
+                    jj, rhs_c = carry
+                    xb, yb = block
+                    r_c, J_c = residual_grad(
+                        params, spec, xb, yb, None, force_spec=force_spec
+                    )
+                    r_c = jnp.reshape(r_c, (-1,))
+                    return (jj + J_c.T @ J_c, rhs_c + J_c.T @ r_c), r_c
 
-    s = 1.0 / float(r.shape[0]) if scale is None else float(scale)
-    JJ, rhs = normal_equations(J, r, s)
+                (JJ_acc, rhs_acc), r_scan = jax.lax.scan(
+                    _scan_body, (JJ_acc, rhs_acc), (x_blocks, y_blocks)
+                )
+            else:
+                sw_blocks = jnp.reshape(
+                    sample_weight[: n_full * chunk_size],
+                    (n_full, chunk_size) + sample_weight.shape[1:],
+                )
+
+                def _scan_body(carry, block):
+                    jj, rhs_c = carry
+                    xb, yb, swb = block
+                    r_c, J_c = residual_grad(
+                        params, spec, xb, yb, swb, force_spec=force_spec
+                    )
+                    r_c = jnp.reshape(r_c, (-1,))
+                    return (jj + J_c.T @ J_c, rhs_c + J_c.T @ r_c), r_c
+
+                (JJ_acc, rhs_acc), r_scan = jax.lax.scan(
+                    _scan_body, (JJ_acc, rhs_acc), (x_blocks, y_blocks, sw_blocks)
+                )
+            r_parts.append(jnp.reshape(r_scan, (-1,)))
+
+        if rem > 0:
+            sw_rem = (
+                None
+                if sample_weight is None
+                else sample_weight[n_full * chunk_size :]
+            )
+            r_c, J_c = residual_grad(
+                params,
+                spec,
+                x[n_full * chunk_size :],
+                y[n_full * chunk_size :],
+                sw_rem,
+                force_spec=force_spec,
+            )
+            r_c = jnp.reshape(r_c, (-1,))
+            JJ_acc = JJ_acc + (J_c.T @ J_c)
+            rhs_acc = rhs_acc + (J_c.T @ r_c)
+            r_parts.append(r_c)
+
+        r = jnp.concatenate(r_parts) if len(r_parts) > 1 else r_parts[0]
+        s = 1.0 / float(r.shape[0]) if scale is None else float(scale)
+        JJ, rhs = s * JJ_acc, s * rhs_acc
 
     return NormalEquations(
         JJ=JJ, rhs=rhs, r=r, loss=0.5 * s * jnp.sum(jnp.square(r)),

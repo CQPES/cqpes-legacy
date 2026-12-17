@@ -1,13 +1,15 @@
 import importlib.util
 import inspect
+import json
 import os
-from typing import Any, Callable, Dict, List
-from typing import Optional
+from dataclasses import replace
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from sklearn.model_selection import train_test_split
 
 from cqpes.types import CQPESData, TrainConfig
+from cqpes.types.train import FitConfig
 from cqpes.utils.workspace import ExperimentWorkspace
 
 
@@ -192,11 +194,117 @@ def _reset_split_seed_cache() -> None:
     _SPLIT_SEED = None
 
 
-def _describe_split_seed(seed: int) -> str:
+def _parse_env_seed(env_name: str) -> Optional[int]:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return None
+    try:
+        seed = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"{env_name} must be an integer, got {raw!r}"
+        ) from None
+    if seed < 0:
+        raise ValueError(
+            f"{env_name} must be non-negative, got {seed}"
+        )
+    return seed
+
+
+def _resolve_split_seed_with_source(
+    config_seed: Optional[int] = None,
+    data_seed: Optional[int] = None,
+) -> Tuple[int, str]:
+    """Resolve the train/valid/test split seed and its provenance.
+
+    Precedence (highest -> lowest):
+      1. ``CQPES_TRAIN_SEED`` environment variable
+      2. ``split_seed`` in ``train.json`` / ``transfer.json``
+      3. ``seed`` saved by ``cqpes prepare`` in ``data/seed.npy``
+      4. Fresh random seed drawn once per process
+    """
+    env_seed = _parse_env_seed("CQPES_TRAIN_SEED")
+    if env_seed is not None:
+        return env_seed, "env:CQPES_TRAIN_SEED"
+    if config_seed is not None:
+        return int(config_seed), "config:split_seed"
+    if data_seed is not None:
+        return int(data_seed), "data:seed.npy"
+    return _resolve_split_seed(), "drawn"
+
+
+def _describe_split_seed(seed: int, source: Optional[str] = None) -> str:
     """Human-readable provenance for ``seed`` (log lines only)."""
-    if os.environ.get("CQPES_TRAIN_SEED", "").strip():
+    if source is None:
+        if os.environ.get("CQPES_TRAIN_SEED", "").strip():
+            return f"{seed} (CQPES_TRAIN_SEED)"
+        return f"{seed} (drawn; export CQPES_TRAIN_SEED={seed} to reproduce)"
+    if source == "env:CQPES_TRAIN_SEED":
         return f"{seed} (CQPES_TRAIN_SEED)"
+    if source == "config:split_seed":
+        return f"{seed} (config split_seed)"
+    if source == "data:seed.npy":
+        return f"{seed} (data/seed.npy from prepare)"
     return f"{seed} (drawn; export CQPES_TRAIN_SEED={seed} to reproduce)"
+
+
+def _resolve_init_seed_with_source(
+    config_seed: Optional[int] = None,
+) -> Tuple[int, str]:
+    """Resolve the weight initialization seed and its provenance.
+
+    Precedence (highest -> lowest):
+      1. ``CQPES_INIT_SEED`` environment variable
+      2. ``init_seed`` in ``train.json``
+      3. Fresh random seed drawn per run (never fixed by ``prepare`` so
+         ensemble runs on the same split get independent weight initializations)
+    """
+    env_seed = _parse_env_seed("CQPES_INIT_SEED")
+    if env_seed is not None:
+        return env_seed, "env:CQPES_INIT_SEED"
+    if config_seed is not None:
+        return int(config_seed), "config:init_seed"
+    drawn = int(np.random.SeedSequence().entropy % (2**31))
+    return drawn, "drawn"
+
+
+def _describe_init_seed(seed: int, source: str) -> str:
+    if source == "env:CQPES_INIT_SEED":
+        return f"{seed} (CQPES_INIT_SEED)"
+    if source == "config:init_seed":
+        return f"{seed} (config init_seed)"
+    return f"{seed} (drawn; export CQPES_INIT_SEED={seed} to reproduce)"
+
+
+def _save_seeds(
+    workdir: str,
+    split_seed: int,
+    split_seed_source: str,
+    init_seed: Optional[int],
+    init_seed_source: str,
+) -> None:
+    payload = {
+        "split_seed": int(split_seed),
+        "split_seed_source": split_seed_source,
+        "init_seed": None if init_seed is None else int(init_seed),
+        "init_seed_source": init_seed_source,
+    }
+    with open(os.path.join(workdir, "seeds.json"), "w") as f:
+        json.dump(payload, f, indent=4)
+
+
+def _warn_ignored_rnc_fit_fields(fit: FitConfig) -> None:
+    """Tell the user explicitly when TF-only fit knobs are ignored by rnc-lm."""
+    if fit.batch_size != -1:
+        print(
+            f"  [{'INFO':^10}] rnc-lm uses full-batch Gauss-Newton "
+            f"(chunked by rnc-lm.gn_chunk); fit.batch_size={fit.batch_size} is ignored."
+        )
+    if fit.lr != FitConfig.lr:
+        print(
+            f"  [{'INFO':^10}] rnc-lm controls step size via damping (lam0) "
+            f"and trust ratio; fit.lr={fit.lr} is ignored."
+        )
 
 
 def _split_dataset(
@@ -248,37 +356,62 @@ def _run_rnc_engine(
     subset_idx_map: Dict[str, np.ndarray],
     workspace: ExperimentWorkspace,
     has_forces: bool,
+    input_dim: Optional[int] = None,
+    f_scale: Optional[float] = None,
+    init_seed: Optional[int] = None,
 ) -> Any:
     """Train with the JAX RNC-LM engine (``cqpes.rnc``).
 
-    Kept separate from the classic-LM body so that *no* ``rnc-lm`` field can
-    leak into that path (and none of its fields into this one).  Everything it
-    needs from the data set is already numpy: ``fit_x``/``fit_y`` (packed
-    targets), per-split mean-1 ``weights`` and the split indices.  Neither the
-    retired ``cqpes.lm`` engine nor TensorFlow is imported here: the checkpoint
-    is written as Keras' HDF5 schema directly with :mod:`h5py`
-    (``cqpes.utils.weights.save_arrays``), so a JAX fit owns the GPU alone.
+    Supports both energy-only and force-aided fitting without importing
+    TensorFlow: checkpoints are written directly to Keras' HDF5 layout via
+    :mod:`h5py` (``cqpes.utils.weights.save_arrays``), so a JAX fit owns the
+    GPU alone.
     """
-    if has_forces:
-        raise NotImplementedError(
-            "The RNC-LM engine does not support force-aided fitting yet "
-            "(force head is backlog).  Use the 'lm' engine for force data."
-        )
-
-    from cqpes.rnc.spec import ParamSpec
+    from cqpes.rnc.spec import ForceSpec, ParamSpec
     from cqpes.rnc.trainer import TrainingSession
 
-    spec = ParamSpec.from_network_config(
-        config.network, input_dim=int(fit_x.shape[1])
-    )
+    n_feat = int(fit_x.shape[1]) if input_dim is None else int(input_dim)
+    spec = ParamSpec.from_network_config(config.network, input_dim=n_feat)
 
     # one scaled output unit in meV (same convention as the classic path)
     s_v = (dataset.V_max - dataset.V_min) / 2.0
     e_unit = s_v * 1.0e3
 
+    force_spec = None
+    f_unit = None
+    if has_forces:
+        if dataset.F is None:
+            raise ValueError("has_forces=True requires dataset.F to be present.")
+        force_weight = float(config.fit.force_weight)
+        n_cart = int(dataset.F.shape[1] * 3)
+        if f_scale is None:
+            f_scale = float(np.sqrt(np.mean(np.square(dataset.F))))
+            if f_scale < 1.0e-12:
+                f_scale = 1.0
+        v_p_scale = (dataset.V_max - dataset.V_min) / (
+            dataset.p_max[1:] - dataset.p_min[1:]
+        )
+        force_spec = ForceSpec(
+            n_feat=n_feat,
+            n_cart=n_cart,
+            v_p_scale=tuple(float(v) for v in (v_p_scale / f_scale)),
+            force_weight=force_weight,
+        )
+        f_unit = (
+            float(f_scale / np.sqrt(force_weight) * 1.0e3)
+            if force_weight > 0.0
+            else None
+        )
+
+    _warn_ignored_rnc_fit_fields(config.fit)
+
+    n_residuals_per_sample = (1 + force_spec.n_cart) if force_spec is not None else 1
+    min_cfg = config.rnc_lm.to_minimize(n_residuals_per_sample=n_residuals_per_sample)
+
+    mode_label = "forces + energy" if has_forces else "energy"
     print(
-        f"  [{'NETWORK':^10}] PIP-NN {spec.widths} ({spec.activation}) | "
-        f"params={spec.n_params}"
+        f"  [{'NETWORK':^10}] PIP-NN ({mode_label}) {spec.widths} "
+        f"({spec.activation}) | params={spec.n_params}"
     )
     session = TrainingSession(
         spec,
@@ -288,18 +421,22 @@ def _run_rnc_engine(
         valid_idx=subset_idx_map.get("valid"),
         test_idx=subset_idx_map.get("test"),
         sample_weight=weights,
-        cfg=config.rnc_lm.to_minimize(),
+        cfg=min_cfg,
         workdir=workspace.path,
         epochs=config.fit.epoch,
         patience=config.fit.patience,
         e_unit=e_unit,
         train_config=config,
+        force_spec=force_spec,
+        f_unit=f_unit,
+        init_seed=init_seed,
     )
 
     trainer = session.trainer
     print(
         f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
-        f"accept={config.rnc_lm.accept}, solve={trainer.solve_kind})"
+        f"accept={config.rnc_lm.accept}, solve={trainer.solve_kind}, "
+        f"gn_chunk={min_cfg.gn_chunk})"
     )
 
     result = session.run()
@@ -337,25 +474,49 @@ def run_train(
 
     weighting_func = _load_weighting_func(weighting)
 
-    # 2. backup
-    workspace.backup_artifacts(config.data, config, weighting=weighting)
-
-    # 3. data load & split
+    # 2. data load & seed resolution
     print(f"  [{'LOAD':^10}] Loading dataset from {config.data}...")
 
     dataset = CQPESData.from_dir(config.data)
     X, y, V = dataset.X[:, 1:], dataset.y.reshape(-1, 1), dataset.V
 
+    split_seed, split_seed_source = _resolve_split_seed_with_source(
+        config_seed=config.split_seed,
+        data_seed=dataset.seed,
+    )
+    init_seed, init_seed_source = _resolve_init_seed_with_source(
+        config_seed=config.init_seed,
+    )
+    resolved_config = replace(
+        config,
+        split_seed=split_seed,
+        init_seed=init_seed,
+    )
+
+    # 3. backup (records concrete resolved seeds in workdir/train.json & seeds.json)
+    workspace.backup_artifacts(config.data, resolved_config, weighting=weighting)
+    _save_seeds(
+        workspace.path,
+        split_seed=split_seed,
+        split_seed_source=split_seed_source,
+        init_seed=init_seed,
+        init_seed_source=init_seed_source,
+    )
+
     n_samples = len(X)
 
     indices = np.arange(n_samples)
-    split_seed = _resolve_split_seed()
     subset_idx_map = _split_dataset(indices, config.split, seed=split_seed)
     _save_indices(subset_idx_map, workspace.path)
     print(
         f"  [{'SPLIT':^10}] train/valid/test = "
         f"{len(subset_idx_map['train'])}/{len(subset_idx_map['valid'])}/"
-        f"{len(subset_idx_map['test'])} | seed={_describe_split_seed(split_seed)}"
+        f"{len(subset_idx_map['test'])} | "
+        f"seed={_describe_split_seed(split_seed, split_seed_source)}"
+    )
+    print(
+        f"  [{'INIT':^10}] GlorotUniform (Xavier) | "
+        f"seed={_describe_init_seed(init_seed, init_seed_source)}"
     )
 
     # 3.5 force-aided fitting context
@@ -411,6 +572,7 @@ def run_train(
         )
     else:
         force_weight = config.fit.force_weight
+        f_scale = None
         fit_x, fit_y = X, y
 
     # 4. weighting -- a genuine weighted least-squares problem.
@@ -425,7 +587,7 @@ def run_train(
     # 4.5 engine routing: the RNC-LM engine is a separate, TensorFlow-free path
     if config.rnc_lm is not None:
         _run_rnc_engine(
-            config=config,
+            config=resolved_config,
             dataset=dataset,
             fit_x=fit_x,
             fit_y=fit_y,
@@ -433,6 +595,9 @@ def run_train(
             subset_idx_map=subset_idx_map,
             workspace=workspace,
             has_forces=has_forces,
+            input_dim=int(X.shape[1]),
+            f_scale=f_scale,
+            init_seed=init_seed,
         )
 
         return
@@ -462,7 +627,7 @@ def run_train(
         )
 
         model = PIPNNForceModel(
-            network=build_network(config, input_dim=X.shape[1]),
+            network=build_network(config, input_dim=X.shape[1], init_seed=init_seed),
             n_cart=n_cart,
             v_p_scale=v_p_scale / f_scale,
             force_weight=force_weight,
@@ -472,7 +637,7 @@ def run_train(
     else:
         print(f"  [{'NETWORK':^10}] Constructing PIP-NN with LM Optimizer...")
 
-        model = build_network(config, input_dim=X.shape[1])
+        model = build_network(config, input_dim=X.shape[1], init_seed=init_seed)
 
     # classic LM only: the upstream package, untouched
     import tf_levenberg_marquardt as lm

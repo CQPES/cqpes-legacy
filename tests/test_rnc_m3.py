@@ -692,12 +692,18 @@ class ChunkedAssemblyTest(unittest.TestCase):
         self.assertIn("assemble", str(ctx.exception))
 
     def test_config_threads_gn_chunk(self):
-        from cqpes.rnc.config import RNCConfig
+        from cqpes.rnc.config import DEFAULT_GN_TARGET_ROWS, RNCConfig
 
         cfg = RNCConfig(rnc_order=2, gn_chunk=128)
 
         self.assertEqual(cfg.to_minimize().gn_chunk, 128)
-        self.assertIsNone(RNCConfig().to_minimize().gn_chunk)
+        self.assertEqual(RNCConfig().gn_chunk, "auto")
+        self.assertEqual(RNCConfig().to_minimize().gn_chunk, DEFAULT_GN_TARGET_ROWS)
+        self.assertEqual(
+            RNCConfig().to_minimize(n_residuals_per_sample=28).gn_chunk,
+            DEFAULT_GN_TARGET_ROWS // 28,
+        )
+        self.assertIsNone(RNCConfig(gn_chunk=None).to_minimize().gn_chunk)
 
 
 class LoggingTest(unittest.TestCase):

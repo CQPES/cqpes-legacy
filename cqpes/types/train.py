@@ -1,7 +1,7 @@
 import json
 import os
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Literal, Type, TypeVar
+from typing import Any, Dict, List, Literal, Optional, Type, TypeVar
 
 import numpy as np
 
@@ -58,6 +58,9 @@ class TrainConfig:
     # engine, *not* the legacy TF fields.
     rnc_lm: RNCConfig | None = None
     split: List[float] = field(default_factory=lambda: [0.9, 0.05, 0.05])
+    # optional reproducible seeds (env vars CQPES_TRAIN_SEED / CQPES_INIT_SEED override)
+    split_seed: Optional[int] = None
+    init_seed: Optional[int] = None
 
     def __post_init__(self) -> None:
         for f in fields(self):
@@ -95,6 +98,14 @@ class TrainConfig:
                 f"split fractions must sum to 1.0, got {sum(self.split)}"
             )
 
+        for seed_name in ("split_seed", "init_seed"):
+            seed_val = getattr(self, seed_name)
+            if seed_val is not None:
+                if isinstance(seed_val, bool) or not isinstance(seed_val, int) or seed_val < 0:
+                    raise ValueError(
+                        f"{seed_name} must be a non-negative integer, got {seed_val!r}"
+                    )
+
     @classmethod
     def from_json(
         cls,
@@ -118,16 +129,22 @@ class TrainConfig:
         with open(config_json, "r") as f:
             d = json.load(f)
 
+        has_lm_key = "lm" in d and d["lm"] is not None
+        has_rnc_key = (
+            ("rnc-lm" in d and d["rnc-lm"] is not None)
+            or ("rnc_lm" in d and d["rnc_lm"] is not None)
+        )
         lm_raw = d.get("lm")
         # workspaces written by `backup_artifacts` use the dataclass field
         # name ("rnc_lm"); hand-written configs follow the documented
         # "rnc-lm" spelling.  Accept both.
         rnc_raw = d.get("rnc-lm", d.get("rnc_lm"))
-        # empty dicts carry no information: treat them as absent so
-        # placeholder keys never trigger the mutual-exclusion error
+        # If both keys are present as empty dicts (legacy placeholder pattern),
+        # treat both as absent; if ONLY `"rnc-lm": {}` is given without `"lm"`,
+        # honour it as default RNCConfig().
         if isinstance(lm_raw, dict) and not lm_raw:
             lm_raw = None
-        if isinstance(rnc_raw, dict) and not rnc_raw:
+        if isinstance(rnc_raw, dict) and not rnc_raw and has_lm_key:
             rnc_raw = None
 
         if lm_raw is not None and rnc_raw is not None:
@@ -159,4 +176,6 @@ class TrainConfig:
             lm=lm,
             rnc_lm=rnc_lm,
             split=d.get("split", [0.9, 0.05, 0.05]),
+            split_seed=d.get("split_seed"),
+            init_seed=d.get("init_seed"),
         )

@@ -81,6 +81,8 @@ def save_arrays(
     path: str,
     arrays: Sequence[np.ndarray],
     names: Optional[Sequence[str]] = None,
+    *,
+    force_wrapped: bool = False,
 ) -> str:
     """Write a flat ``[W0, b0, W1, b1, ...]`` list as a Keras-2 weights file.
 
@@ -89,6 +91,8 @@ def save_arrays(
         arrays: kernels and biases, alternating, in ``ParamSpec.flat_names``
             order (``W0, b0, W1, b1, ...``).
         names: optional layer names; defaults to :func:`layer_names`.
+        force_wrapped: when ``True``, write under ``model/network/layers/...``
+            to match ``ModelWrapper(PIPNNForceModel(network))`` nesting.
 
     The layout is exactly what ``keras.Model.save_weights`` produces, so the
     file stays loadable by Keras and by every existing CQPES release.
@@ -118,7 +122,12 @@ def save_arrays(
     with h5py.File(path, "w") as handle:
         model = handle.create_group("model")
         model.create_group("vars")  # Keras writes this empty group
-        layers = model.create_group("layers")
+        if force_wrapped:
+            network = model.create_group("network")
+            network.create_group("vars")
+            layers = network.create_group("layers")
+        else:
+            layers = model.create_group("layers")
 
         for index, name in enumerate(names):
             layer = layers.create_group(name)
@@ -134,19 +143,24 @@ def save_arrays(
 def load_arrays(path: str) -> List[np.ndarray]:
     """Read a Keras-2 weights file as a flat ``[W0, b0, W1, b1, ...]`` list.
 
-    Works on files written by Keras (any CQPES release) and by
-    :func:`save_arrays`.  The number of variables per layer is not assumed --
-    every dataset under ``vars`` is returned in its numeric order.
+    Works on files written by Keras (any CQPES release, energy-only or
+    force-wrapped) and by :func:`save_arrays`.  The number of variables per
+    layer is not assumed -- every dataset under ``vars`` is returned in its
+    numeric order.
     """
     import h5py
 
     with h5py.File(path, "r") as handle:
-        if "model/layers" not in handle:
+        if "model/layers" in handle:
+            layers = handle["model/layers"]
+        elif "model/network/layers" in handle:
+            layers = handle["model/network/layers"]
+        else:
             raise ValueError(
-                f"{path}: not a Keras weights file (no 'model/layers' group)"
+                f"{path}: not a Keras weights file (no 'model/layers' or "
+                "'model/network/layers' group)"
             )
 
-        layers = handle["model/layers"]
         names = sorted(layers.keys(), key=_layer_sort_key)
         out: List[np.ndarray] = []
 

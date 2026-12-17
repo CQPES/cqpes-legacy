@@ -150,13 +150,17 @@ def save_keras_checkpoint(
     params: Params,
     spec: ParamSpec,
     path: str,
+    *,
+    force_wrapped: bool = False,
 ) -> str:
     """Write ``params`` as a Keras-compatible ``*.weights.h5``.
 
     Written with :mod:`h5py` (see :func:`cqpes.utils.weights.save_arrays`), so
     the JAX training loop never imports TensorFlow.
     """
-    return save_arrays(path, to_keras_weights(params, spec))
+    return save_arrays(
+        path, to_keras_weights(params, spec), force_wrapped=force_wrapped
+    )
 
 
 def load_keras_checkpoint(path: str, spec: ParamSpec) -> Params:

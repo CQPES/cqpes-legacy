@@ -2,7 +2,7 @@ import json
 import os
 import warnings
 from dataclasses import dataclass, field, fields
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 
 
 @dataclass
@@ -18,6 +18,15 @@ class PrepareConfig:
 
     # forces (optional), plain text (N x 3*Natoms) in eV/Angstrom
     force: Optional[str] = field(default=None, metadata={"must_exist": True})
+
+    # optional energy unit of the input file:
+    #   None (default) -> "eV" for extxyz, "Hartree" for separate xyz + .dat
+    #   "Hartree" / "eV" -> explicit override
+    energy_unit: Optional[Literal["Hartree", "eV"]] = None
+
+    # optional dataset-level default split seed saved into `data/seed.npy`
+    # (does NOT shuffle frame order; overridden by train.json or CQPES_TRAIN_SEED)
+    seed: Optional[int] = None
 
     def __post_init__(
         self,
@@ -59,6 +68,23 @@ class PrepareConfig:
         if self.alpha <= 0:
             raise ValueError(f"alpha must be greater than 0, got {self.alpha}.")
 
+        if self.energy_unit is not None:
+            norm = str(self.energy_unit).strip().lower()
+            if norm == "hartree":
+                self.energy_unit = "Hartree"
+            elif norm == "ev":
+                self.energy_unit = "eV"
+            else:
+                raise ValueError(
+                    f"energy_unit must be 'Hartree' or 'eV', got {self.energy_unit!r}."
+                )
+
+        if self.seed is not None:
+            if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
+                raise ValueError(
+                    f"seed must be a non-negative integer, got {self.seed!r}."
+                )
+
         # input-format rules:
         #   force set    -> force-aided fitting; xyz, energy and force must
         #                   be the SAME extxyz file (coordinates, energies
@@ -76,6 +102,12 @@ class PrepareConfig:
     @property
     def use_extxyz(self) -> bool:
         return self.force is not None or self.xyz == self.energy
+
+    @property
+    def resolved_energy_unit(self) -> Literal["Hartree", "eV"]:
+        if self.energy_unit is not None:
+            return self.energy_unit
+        return "eV" if self.use_extxyz else "Hartree"
 
     @classmethod
     def from_json(
@@ -105,6 +137,8 @@ class PrepareSummary:
     ref_energy: float
     v_range: Tuple[float, float]
     output_dir: str
+    energy_unit: str = "Hartree"
+    seed: Optional[int] = None
 
     def log(self) -> None:
         WIDTH = 80
@@ -113,10 +147,12 @@ class PrepareSummary:
         print(f"  {'Atoms:':<16} {self.n_atoms}")
         print(f"  {'Morse Alpha:':<16} {self.alpha:<16.4f}")
         print(f"  {'PIP Dimension:':<16} {self.n_pip}")
+        if self.seed is not None:
+            print(f"  {'Default Seed:':<16} {self.seed}")
 
         print(f"  {'-' * (WIDTH - 4)}")
 
-        print(f"  {'Ref Energy:':<16} {self.ref_energy:<16.8f} Hartree")
+        print(f"  {'Ref Energy:':<16} {self.ref_energy:<16.8f} {self.energy_unit}")
         print(f"  {'V_min (eV):':<16} {self.v_range[0]:<16.4f}")
         print(f"  {'V_max (eV):':<16} {self.v_range[1]:<16.4f}")
 

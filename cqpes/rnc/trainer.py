@@ -54,7 +54,7 @@ from . import functional as F
 from .config import CAP_INDEX_NOTE, gates_anything
 from . import geometry as GEOM
 from .controller import Controller
-from .spec import ParamSpec, Params
+from .spec import ForceSpec, ParamSpec, Params
 
 __all__ = [
     "Trainer",
@@ -127,25 +127,34 @@ class Trainer:
         cfg: Optional[D.MinimizeConfig] = None,
         e_unit: Optional[float] = None,
         freeze: Optional[np.ndarray] = None,
+        force_spec: Optional[ForceSpec] = None,
+        f_unit: Optional[float] = None,
     ) -> None:
         """Build the closures for one data set.
 
         Args:
             spec: network description.
-            x, y: batch arrays (``(batch, n_feat)``, ``(batch, n_out)``).
+            x, y: batch arrays (``(batch, n_feat)``, ``(batch, n_out)``; packed
+                when ``force_spec`` is set).
             sample_weight: optional ``(batch,)`` / ``(batch, 1)``; it is
                 validated and mean-1 normalised once, here.
             cfg: engine configuration (order, damping, controller).
-            e_unit: value of one scaled output unit in the log's physical unit
-                (e.g. ``s_v * 1e3`` for meV).  ``None`` skips the physical logs.
+            e_unit: value of one scaled energy output unit in the log's
+                physical unit (e.g. ``s_v * 1e3`` for meV).  ``None`` skips
+                the energy physical logs.
             freeze: optional boolean mask over the flat parameter vector;
                 ``True`` entries are held fixed (used by transfer learning to
                 keep the trunk frozen).  The solve then runs in the free
                 subspace, exactly like TF's ``layer.trainable = False``.
+            force_spec: optional :class:`ForceSpec` enabling joint energy+force
+                fitting through the analytical force head.
+            f_unit: value of one scaled force residual unit in ``meV/A``.
         """
         self.spec = spec
         self.cfg = cfg or D.MinimizeConfig()
         self.e_unit = e_unit
+        self.force_spec = force_spec
+        self.f_unit = f_unit
 
         self.freeze = None if freeze is None else np.asarray(freeze, dtype=bool)
 
@@ -203,7 +212,14 @@ class Trainer:
     # ------------------------------------------------------------------ #
     def residual_fn(self, flat: jax.Array) -> jax.Array:
         return jnp.ravel(
-            F.residual(self.spec.from_flat(flat), self.spec, self.x, self.y, self.sw)
+            F.residual(
+                self.spec.from_flat(flat),
+                self.spec,
+                self.x,
+                self.y,
+                self.sw,
+                force_spec=self.force_spec,
+            )
         )
 
     def assemble(self, flat: jax.Array):
@@ -225,6 +241,7 @@ class Trainer:
             self.sw,
             scale=self.scale,
             chunk_size=chunk,
+            force_spec=self.force_spec,
         )
 
         return normal.JJ, normal.rhs, normal.r, normal.J
@@ -232,7 +249,14 @@ class Trainer:
     def taylor_fn(self, flat: jax.Array, c_list: Sequence[jax.Array]):
         order = len(c_list) + 1
         r0, series = F.taylor_residuals(
-            self.spec.from_flat(flat), self.spec, self.x, self.y, c_list, order, self.sw
+            self.spec.from_flat(flat),
+            self.spec,
+            self.x,
+            self.y,
+            c_list,
+            order,
+            self.sw,
+            force_spec=self.force_spec,
         )
 
         return r0, tuple(series)
@@ -242,19 +266,33 @@ class Trainer:
     # ------------------------------------------------------------------ #
     def _metrics(self, flat: jax.Array) -> Dict[str, float]:
         params = self.spec.from_flat(flat)
-        pred = F.predict(params, self.spec, self.x)
+        pred = F.predict(params, self.spec, self.x, force_spec=self.force_spec)
         e = self.y - pred
         e2 = jnp.square(e)
 
         mse = float(jnp.mean(e2))
-        wmse = float(jnp.mean(e2) if self.sw is None else jnp.sum(e2 * self.sw) / jnp.sum(self.sw))
-        loss = 0.5 * self.scale * float(jnp.sum(self.residual_fn(flat) ** 2))
+        if self.sw is None:
+            wmse = mse
+        else:
+            wmse = float(jnp.sum(e2 * self.sw) / (jnp.sum(self.sw) * e2.shape[1]))
+        r = e if self.sw is None else e * jnp.sqrt(self.sw)
+        loss = 0.5 * self.scale * float(jnp.sum(jnp.square(r)))
 
         out = {"loss": loss, "mse": mse, "wmse": wmse}
 
         if self.e_unit is not None:
-            out["E_MAE"] = float(jnp.mean(jnp.abs(e))) * self.e_unit
-            out["E_RMSE"] = float(jnp.sqrt(jnp.mean(e2))) * self.e_unit
+            e_energy = e[:, :1] if self.force_spec is not None else e
+            out["E_MAE"] = float(jnp.mean(jnp.abs(e_energy))) * self.e_unit
+            out["E_RMSE"] = (
+                float(jnp.sqrt(jnp.mean(jnp.square(e_energy)))) * self.e_unit
+            )
+
+        if self.force_spec is not None and self.f_unit is not None:
+            e_force = e[:, 1:]
+            out["F_MAE(meV/A)"] = float(jnp.mean(jnp.abs(e_force))) * self.f_unit
+            out["F_RMSE(meV/A)"] = (
+                float(jnp.sqrt(jnp.mean(jnp.square(e_force)))) * self.f_unit
+            )
 
         return out
 
@@ -265,9 +303,15 @@ class Trainer:
         self,
         params: Optional[Params] = None,
         lam: Optional[float] = None,
+        init_seed: Optional[int] = None,
     ) -> TrainState:
         if params is None:
-            params = self.spec.init(jax.random.PRNGKey(0))
+            if init_seed is None:
+                raw = os.environ.get("CQPES_INIT_SEED", "0").strip()
+                seed = int(raw) if raw else 0
+            else:
+                seed = int(init_seed)
+            params = self.spec.init(jax.random.PRNGKey(seed))
 
         flat = self.spec.to_flat(self.spec.cast(params))
         lam0 = self.cfg.lam0 if lam is None else float(lam)
@@ -306,7 +350,7 @@ class Trainer:
             trials=int(result.trials),
             c_norm=tuple(result.c_norm),
             gated=tuple(result.gated),
-            physical={k: v for k, v in metrics.items() if k.startswith("E_")},
+            physical={k: v for k, v in metrics.items() if k.startswith(("E_", "F_"))},
             stop=result.stop,
         )
 
@@ -507,7 +551,7 @@ class Trainer:
                 c_norm=norm,
                 gated=(),
                 trials=0,
-                physical={k: v for k, v in metrics.items() if k.startswith("E_")},
+                physical={k: v for k, v in metrics.items() if k.startswith(("E_", "F_"))},
                 stop=stop,
             )
 
@@ -559,7 +603,7 @@ class Trainer:
                 c_norm=norm,
                 gated=(),
                 trials=n_trials,
-                physical={k: v for k, v in metrics.items() if k.startswith("E_")},
+                physical={k: v for k, v in metrics.items() if k.startswith(("E_", "F_"))},
                 stop=stop,
             )
 
@@ -619,6 +663,8 @@ def evaluate(
     sample_weight: Optional[np.ndarray] = None,
     e_unit: Optional[float] = None,
     scale: Optional[float] = None,
+    force_spec: Optional[ForceSpec] = None,
+    f_unit: Optional[float] = None,
 ) -> Dict[str, float]:
     """Same metrics as :meth:`Trainer._metrics`, for any batch.
 
@@ -632,11 +678,14 @@ def evaluate(
         spec.dtype,
     )
 
-    e = yj - F.predict(spec.from_flat(flat), spec, xj)
+    e = yj - F.predict(spec.from_flat(flat), spec, xj, force_spec=force_spec)
     e2 = jnp.square(e)
 
     mse = float(jnp.mean(e2))
-    wmse = float(jnp.mean(e2) if sw is None else jnp.sum(e2 * sw) / jnp.sum(sw))
+    if sw is None:
+        wmse = mse
+    else:
+        wmse = float(jnp.sum(e2 * sw) / (jnp.sum(sw) * e2.shape[1]))
     n_res = float(e.size)
     s = (1.0 / n_res) if scale is None else float(scale)
     r = e if sw is None else e * jnp.sqrt(sw)
@@ -645,8 +694,14 @@ def evaluate(
     out = {"loss": loss, "mse": mse, "wmse": wmse}
 
     if e_unit is not None:
-        out["E_MAE"] = float(jnp.mean(jnp.abs(e))) * e_unit
-        out["E_RMSE"] = float(jnp.sqrt(jnp.mean(e2))) * e_unit
+        e_energy = e[:, :1] if force_spec is not None else e
+        out["E_MAE"] = float(jnp.mean(jnp.abs(e_energy))) * e_unit
+        out["E_RMSE"] = float(jnp.sqrt(jnp.mean(jnp.square(e_energy)))) * e_unit
+
+    if force_spec is not None and f_unit is not None:
+        e_force = e[:, 1:]
+        out["F_MAE(meV/A)"] = float(jnp.mean(jnp.abs(e_force))) * f_unit
+        out["F_RMSE(meV/A)"] = float(jnp.sqrt(jnp.mean(jnp.square(e_force)))) * f_unit
 
     return out
 
@@ -766,6 +821,9 @@ class TrainingSession:
         progress: bool = True,
         ckpt_prefix: str = "model",
         freeze: Optional[np.ndarray] = None,
+        force_spec: Optional[ForceSpec] = None,
+        f_unit: Optional[float] = None,
+        init_seed: Optional[int] = None,
     ) -> None:
         self.spec = spec
         self.cfg = cfg or D.MinimizeConfig()
@@ -774,6 +832,9 @@ class TrainingSession:
         self.patience = int(patience)
         self.progress = bool(progress)
         self.e_unit = e_unit
+        self.force_spec = force_spec
+        self.f_unit = f_unit
+        self.init_seed = init_seed
         self.save_checkpoints = bool(save_checkpoints)
         self.ckpt_prefix = ckpt_prefix
 
@@ -799,7 +860,7 @@ class TrainingSession:
         for name, idx in self.splits.items():
             if idx is None:
                 self.weights[name] = None
-            elif w is None:
+            elif w is None or idx.size == 0:
                 self.weights[name] = np.ones((idx.size, 1))
             else:
                 sub = w[idx].reshape(-1, 1)
@@ -813,6 +874,8 @@ class TrainingSession:
             cfg=self.cfg,
             e_unit=e_unit,
             freeze=freeze,
+            force_spec=force_spec,
+            f_unit=f_unit,
         )
 
         self._x = x
@@ -865,7 +928,7 @@ class TrainingSession:
         """Run up to ``epochs`` LM iterations, returning the best weights."""
         import cqpes.rnc.io as IO
 
-        state = self.trainer.initial_state(params)
+        state = self.trainer.initial_state(params, init_seed=self.init_seed)
         logs: List[EpochLogs] = []
         val: List[Dict[str, float]] = []
         checkpoints: List[str] = []
@@ -900,6 +963,8 @@ class TrainingSession:
                         self._y[self.valid_idx],
                         self.weights["valid"],
                         e_unit=self.e_unit,
+                        force_spec=self.force_spec,
+                        f_unit=self.f_unit,
                     )
                     val.append(metrics)
                     record.update({f"val_{k}": v for k, v in metrics.items()})
@@ -929,6 +994,7 @@ class TrainingSession:
                             },
                             self.spec,
                             path,
+                            force_wrapped=(self.force_spec is not None),
                         )
                         checkpoints.append(path)
                 else:

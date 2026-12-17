@@ -39,6 +39,7 @@ import numpy as np
 
 __all__ = [
     "ACTIVATIONS",
+    "ForceSpec",
     "ParamSpec",
     "Params",
 ]
@@ -58,6 +59,33 @@ ACTIVATIONS = {
     "sigmoid": jax.nn.sigmoid,
     "isru": _isru,
 }
+
+
+@dataclass(frozen=True)
+class ForceSpec:
+    """Pure-data descriptor for the analytical force head in RNC-LM.
+
+    Mirrors :class:`cqpes.utils.model.PIPNNForceModel`:
+    input rows are packed as ``[X | flatten(dp/dxyz)]`` and output rows as
+    ``[y | sqrt(force_weight) * F_norm]``.
+    """
+
+    n_feat: int
+    n_cart: int
+    v_p_scale: Tuple[float, ...]
+    force_weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if int(self.n_feat) <= 0 or int(self.n_cart) <= 0:
+            raise ValueError(
+                f"n_feat and n_cart must be positive, got {self.n_feat}, {self.n_cart}"
+            )
+        if len(self.v_p_scale) != int(self.n_feat):
+            raise ValueError(
+                f"v_p_scale length {len(self.v_p_scale)} != n_feat {self.n_feat}"
+            )
+        if float(self.force_weight) < 0.0:
+            raise ValueError(f"force_weight must be >= 0, got {self.force_weight}")
 
 
 @dataclass(frozen=True)

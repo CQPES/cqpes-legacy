@@ -108,9 +108,10 @@ def v_calc_dp(
 def v_calc_V(
     energy_list: np.ndarray,
     ref_energy: float,
+    energy_unit: str = "Hartree",
 ) -> np.ndarray:
-    #V_list = (energy_list - ref_energy) * Hartree
-    V_list = energy_list - ref_energy #直接使用eV进行拟合
+    scale = Hartree if energy_unit == "Hartree" else 1.0
+    V_list = (energy_list - ref_energy) * scale
 
     return V_list
 
@@ -125,15 +126,18 @@ def run_prepare_msa(
     msa = load_msa_so(msa_path)
     basis = msa.basis
 
+    energy_unit = config.resolved_energy_unit
+
     if config.use_extxyz:
-        # extxyz energies are V (eV, taken as-is) - no reference shift;
-        # the stored reference stays 0.0 (Hartree) for export/inference
+        # extxyz energies are V (eV by default, or Hartree if explicitly set)
         xyz_list, V_list, F_list, _ = load_extxyz_dataset(
             config.xyz, want_forces=config.force is not None
         )
+        if energy_unit == "Hartree":
+            V_list = V_list * Hartree
         ref_energy = 0.0
     else:
-        # legacy: xyz + absolute electronic energies in Hartree
+        # separate xyz + energy .dat (Hartree by default; configurable via energy_unit)
         mol_list = cast(List[Atoms], read(config.xyz, index=":"))
         xyz_list = np.array([mol.get_positions() for mol in mol_list])
 
@@ -150,7 +154,7 @@ def run_prepare_msa(
         else:
             ref_energy = float(energy_list.min())
 
-        V_list = v_calc_V(energy_list, ref_energy)
+        V_list = v_calc_V(energy_list, ref_energy, energy_unit=energy_unit)
 
         F_list = None
 
@@ -190,6 +194,7 @@ def run_prepare_msa(
         ref_energy=ref_energy,
         F=F_list,
         dp=dp_list,
+        seed=config.seed,
     )
 
     output_path = cqpes_data.to_dir(config.output)
@@ -208,4 +213,6 @@ def run_prepare_msa(
         ref_energy=ref_energy,
         v_range=(cqpes_data.V_min, cqpes_data.V_max),
         output_dir=output_path,
+        energy_unit=energy_unit,
+        seed=config.seed,
     )

@@ -377,11 +377,11 @@ def run_export(
             f"  [{'JAXPIP':^10}] Saved pure Equinox model to: "
             f"{os.path.basename(model_eqx)}"
         )
-    elif export_type == 'cpp_header':
+    elif export_type == "cpp_header":
         _model2cpp_header(
-            model_wrapper.model,
+            model,
             export_dir,
-            **phys_dict
+            **phys_dict,
         )
         print(
             f"  [{'CPP_HEADER':^10}] Saved cpp header to: "

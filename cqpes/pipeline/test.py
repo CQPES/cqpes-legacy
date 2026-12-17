@@ -11,11 +11,7 @@ from cqpes.types import CQPESData, TrainConfig
 from cqpes.utils.train import find_best_checkpoint
 from cqpes.utils.workspace import ExperimentWorkspace
 
-# 1 eV in cm-1 -- CODATA 2022 (= 219474.63136314112 / 27.211386245981167).
-# Must match the factor used when the training targets are written to eV
-# (cocopes.io.generate_cqpes_input) and the one COCO-infer uses for its Hartree
-# output; the historical value 8065.541 carried a 3.6e-7 relative bias into
-# every reported energy.
+# 1 eV in cm^-1 (CODATA 2022: 219474.63136314112 / 27.211386245981167).
 eV_to_wavenumber = 8065.543937349212
 
 _ERR_SCALE = {"eV": 1e3, "wavenumber": eV_to_wavenumber}

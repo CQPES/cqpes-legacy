@@ -22,6 +22,9 @@ class CQPESData:
     p_max: Optional[np.ndarray] = None
     V_min: Optional[float] = None
     V_max: Optional[float] = None
+    # optional dataset-level default split seed recorded by `cqpes prepare`
+    # (never shuffles frame order; overridden by train.json or CQPES_TRAIN_SEED)
+    seed: Optional[int] = None
 
     def __post_init__(self) -> None:
         n_samples = self.p.shape[0]
@@ -116,6 +119,9 @@ class CQPESData:
 
             return np.load(f_path)
 
+        seed_arr = _load_optional("seed.npy")
+        seed = None if seed_arr is None else int(seed_arr.item())
+
         return cls(
             xyz=_load("xyz.npy"),
             alpha=_load("alpha.npy").item(),
@@ -128,6 +134,7 @@ class CQPESData:
             p_max=_load("p_max.npy"),
             V_min=_load("V_min.npy").item(),
             V_max=_load("V_max.npy").item(),
+            seed=seed,
         )
 
     def to_dir(
@@ -155,6 +162,9 @@ class CQPESData:
         if self.dp is not None:
             payload["dp.npy"] = self.dp
 
+        if self.seed is not None:
+            payload["seed.npy"] = np.asarray(int(self.seed), dtype=np.int64)
+
         for filename, data in payload.items():
             np.save(os.path.join(path, filename), data)
 
@@ -179,4 +189,5 @@ class CQPESData:
             p_max=self.p_max,
             V_min=self.V_min,
             V_max=self.V_max,
+            seed=self.seed,
         )
