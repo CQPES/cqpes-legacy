@@ -70,7 +70,10 @@ class DocConsistencyTest(unittest.TestCase):
                 if name.endswith(".py"):
                     yield os.path.join(root, name)
 
-        yield os.path.join(REPO, "README.md")
+        for doc in ("README.md", "SPEC.md", "AGENTS.md", os.path.join("skills", "cqpes", "SKILL.md")):
+            path = os.path.join(REPO, doc)
+            if os.path.exists(path):
+                yield path
 
     def test_no_stale_wording(self):
         offenders = []
