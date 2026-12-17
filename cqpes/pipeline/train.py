@@ -1,7 +1,7 @@
 import importlib.util
 import inspect
 import os
-from typing import Callable, Dict, List
+from typing import Any, Callable, Dict, List
 from typing import Optional
 
 import numpy as np
@@ -66,16 +66,158 @@ def _load_weighting_func(
     raise ImportError(f"[FATAL] Failed to load module from '{weight_path}'.")
 
 
+def _evaluate_weights(
+    weighting_func: Callable[[float], float],
+    V: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a pluggable weighting function on the target energies.
+
+    Single source of truth for ``cqpes train -w`` and ``cqpes transfer -w``
+    so the two pipelines cannot drift in how weights are *validated*: every
+    weight must be finite and non-negative (a negative weight would make the
+    transfer objective non-PSD, and ``sqrt(w)`` NaN).
+
+    NOTE: the two pipelines still *use* the weights differently -- `train`
+    passes them to keras as ``sample_weight`` (metrics only, see the call site
+    in ``run_train``), while ``transfer`` folds ``sqrt(w)`` into the residual
+    (a genuine weighted least squares).  See the weighting block in
+    ``pipeline/transfer.py`` for the full explanation.
+    """
+    weights = np.fromiter(
+        (weighting_func(v) for v in V),
+        dtype=np.float64,
+        count=len(V),
+    )
+
+    if weights.shape != (len(V),):
+        raise ValueError(
+            f"The weighting function returned {weights.size} weights for "
+            f"{len(V)} samples."
+        )
+
+    if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
+        finite = weights[np.isfinite(weights)]
+        lo = f"{finite.min():g}" if finite.size else "n/a"
+        hi = f"{finite.max():g}" if finite.size else "n/a"
+        raise ValueError(
+            "The weighting function must return finite, non-negative weights "
+            f"(got min={lo}, max={hi})."
+        )
+
+    mean = float(weights.mean()) if weights.size else 0.0
+
+    if mean <= 0.0:
+        raise ValueError(
+            "The weighting function returned all-zero weights: the weighted "
+            "problem is degenerate (no residual carries any information)."
+        )
+
+    # A weighting function is defined only up to a constant factor, so we
+    # normalise to mean 1.  This is a no-op for every current consumer (Keras'
+    # weighted mean and `_ecef_metrics`' wRMSE both use weight *ratios*), and
+    # it is what makes the transition to objective-level weighting safe: the
+    # damped normal equations become J^T W J + lambda D, which scales with
+    # w while lambda*D does not, so the absolute scale of w must not be free.
+    return weights / mean
+
+
+def _normalise_weights_per_split(
+    weights: np.ndarray,
+    subset_idx_map: Dict[str, np.ndarray],
+) -> np.ndarray:
+    """Normalise the weights of each split to mean 1.
+
+    A weighting function is defined only up to a constant factor.  The LM
+    engine normalises whatever batch it receives (``Trainer._as_sample_weight``),
+    so for full-batch fits the *fitted* loss already uses mean-1 weights; this
+    helper makes the *reported* numbers agree with it as well: with mean-1
+    weights per split, Keras' weighted mean ``sum(w e^2)/sum(w)`` and the
+    trainer's ``mean(w e^2)`` are the same number, so
+    ``loss == wmse`` and ``val_loss == val_wmse``.
+    """
+    w = np.array(weights, dtype=np.float64, copy=True)
+
+    for idx in subset_idx_map.values():
+        if len(idx) == 0:
+            continue
+
+        mean = float(w[idx].mean())
+
+        if mean > 0.0:
+            w[idx] /= mean
+
+    return w
+
+
+_SPLIT_SEED: Optional[int] = None
+
+
+def _resolve_split_seed() -> int:
+    """Seed for the train/valid/test partition.
+
+    ``CQPES_TRAIN_SEED`` pins the partition: every run that exports the same
+    value sees exactly the same train/valid/test sets, which is what makes two
+    fits comparable (and a run reproducible).  When the variable is unset a
+    seed is drawn once per process and printed by the pipelines, so a run can
+    be reproduced afterwards by exporting the printed value.
+
+    The value is cached because ``cqpes transfer`` resolves the seed in more
+    than one place and every caller within a single run must agree.
+    """
+    global _SPLIT_SEED
+
+    if _SPLIT_SEED is None:
+        raw = os.environ.get("CQPES_TRAIN_SEED", "").strip()
+        if raw:
+            try:
+                seed = int(raw)
+            except ValueError:
+                raise ValueError(
+                    f"CQPES_TRAIN_SEED must be an integer, got {raw!r}"
+                ) from None
+            if seed < 0:
+                raise ValueError(
+                    f"CQPES_TRAIN_SEED must be non-negative, got {seed}"
+                )
+        else:
+            seed = int(np.random.SeedSequence().entropy % (2**31))
+        _SPLIT_SEED = seed
+
+    return _SPLIT_SEED
+
+
+def _reset_split_seed_cache() -> None:
+    """Forget the cached seed (tests only)."""
+    global _SPLIT_SEED
+    _SPLIT_SEED = None
+
+
+def _describe_split_seed(seed: int) -> str:
+    """Human-readable provenance for ``seed`` (log lines only)."""
+    if os.environ.get("CQPES_TRAIN_SEED", "").strip():
+        return f"{seed} (CQPES_TRAIN_SEED)"
+    return f"{seed} (drawn; export CQPES_TRAIN_SEED={seed} to reproduce)"
+
+
 def _split_dataset(
     indices: np.ndarray,
     split_ratio: List[float],
+    seed: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
+    """Partition ``indices`` into train/valid/test.
+
+    ``seed`` is forwarded to :func:`sklearn.model_selection.train_test_split`
+    as ``random_state``: the same seed always yields the same partition, and
+    ``None`` (the default) keeps the historical, unseeded behaviour.
+    """
     r_train, r_valid, r_test = split_ratio
 
-    train_idx, valid_idx = train_test_split(indices, test_size=(1 - r_train))
+    train_idx, valid_idx = train_test_split(
+        indices, test_size=(1 - r_train), random_state=seed
+    )
 
     valid_idx, test_idx = train_test_split(
-        valid_idx, test_size=(r_test / (1 - r_train))
+        valid_idx, test_size=(r_test / (1 - r_train)), random_state=seed
     )
 
     return {
@@ -97,24 +239,96 @@ def _save_indices(
         )
 
 
+def _run_rnc_engine(
+    config: TrainConfig,
+    dataset: CQPESData,
+    fit_x: np.ndarray,
+    fit_y: np.ndarray,
+    weights: np.ndarray,
+    subset_idx_map: Dict[str, np.ndarray],
+    workspace: ExperimentWorkspace,
+    has_forces: bool,
+) -> Any:
+    """Train with the JAX RNC-LM engine (``cqpes.rnc``).
+
+    Kept separate from the classic-LM body so that *no* ``rnc-lm`` field can
+    leak into that path (and none of its fields into this one).  Everything it
+    needs from the data set is already numpy: ``fit_x``/``fit_y`` (packed
+    targets), per-split mean-1 ``weights`` and the split indices.  Neither the
+    retired ``cqpes.lm`` engine nor TensorFlow is imported here: the checkpoint
+    is written as Keras' HDF5 schema directly with :mod:`h5py`
+    (``cqpes.utils.weights.save_arrays``), so a JAX fit owns the GPU alone.
+    """
+    if has_forces:
+        raise NotImplementedError(
+            "The RNC-LM engine does not support force-aided fitting yet "
+            "(force head is backlog).  Use the 'lm' engine for force data."
+        )
+
+    from cqpes.rnc.spec import ParamSpec
+    from cqpes.rnc.trainer import TrainingSession
+
+    spec = ParamSpec.from_network_config(
+        config.network, input_dim=int(fit_x.shape[1])
+    )
+
+    # one scaled output unit in meV (same convention as the classic path)
+    s_v = (dataset.V_max - dataset.V_min) / 2.0
+    e_unit = s_v * 1.0e3
+
+    print(
+        f"  [{'NETWORK':^10}] PIP-NN {spec.widths} ({spec.activation}) | "
+        f"params={spec.n_params}"
+    )
+    session = TrainingSession(
+        spec,
+        fit_x,
+        fit_y,
+        train_idx=subset_idx_map["train"],
+        valid_idx=subset_idx_map.get("valid"),
+        test_idx=subset_idx_map.get("test"),
+        sample_weight=weights,
+        cfg=config.rnc_lm.to_minimize(),
+        workdir=workspace.path,
+        epochs=config.fit.epoch,
+        patience=config.fit.patience,
+        e_unit=e_unit,
+        train_config=config,
+    )
+
+    trainer = session.trainer
+    print(
+        f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
+        f"accept={config.rnc_lm.accept}, solve={trainer.solve_kind})"
+    )
+
+    result = session.run()
+
+    print(
+        f"  [{'RESULT':^10}] stopped={result.stopped} | "
+        f"epochs={len(result.logs)} | best epoch={result.best_epoch} | "
+        f"best {session.monitor}={result.best_val:.6e} | "
+        f"checkpoints={len(result.checkpoints)}"
+    )
+
+    return result
+
+
 def run_train(
     config: TrainConfig,
     weighting: Optional[str] = None,
 ) -> None:
-    # lazy import
-    from cqpes._env import _setup_tensorflow
+    """Train a PIP-NN PES.
 
-    _setup_tensorflow(use_gpu=True)
+    Two engines, selected by the config key:
 
-    import tensorflow as tf
-    from tensorflow.keras.callbacks import ModelCheckpoint  # type: ignore
-    from tensorflow.keras.callbacks import TensorBoard  # type: ignore
-
-    from cqpes.utils.model import (
-        PhysicalResidualMetric,
-        PIPNNForceModel,
-        build_network,
-    )
+    * ``"lm"``     -- classic LM through the upstream ``tf_levenberg_marquardt``
+      package (the TensorFlow path; imported only when this engine is chosen);
+    * ``"rnc-lm"`` -- the JAX RNC-LM engine (``cqpes.rnc``): the fit runs in
+      JAX and **no RNC field is ever handed to the TF code**.  TensorFlow is
+      touched only to serialize the checkpoint (``cqpes.rnc.io`` writes the
+      same ``.weights.h5`` layout the rest of the toolchain reads).
+    """
 
     # 1. create context
     workspace = ExperimentWorkspace.create(config.workdir)
@@ -135,8 +349,14 @@ def run_train(
     n_samples = len(X)
 
     indices = np.arange(n_samples)
-    subset_idx_map = _split_dataset(indices, config.split)
+    split_seed = _resolve_split_seed()
+    subset_idx_map = _split_dataset(indices, config.split, seed=split_seed)
     _save_indices(subset_idx_map, workspace.path)
+    print(
+        f"  [{'SPLIT':^10}] train/valid/test = "
+        f"{len(subset_idx_map['train'])}/{len(subset_idx_map['valid'])}/"
+        f"{len(subset_idx_map['test'])} | seed={_describe_split_seed(split_seed)}"
+    )
 
     # 3.5 force-aided fitting context
     # residual layout: [y | sqrt(force_weight) * F / f_scale] per sample.
@@ -193,14 +413,47 @@ def run_train(
         force_weight = config.fit.force_weight
         fit_x, fit_y = X, y
 
-    # 4. weighting
-    weights = np.fromiter(
-        (weighting_func(v) for v in V),
-        dtype=np.float64,
-        count=len(V),
+    # 4. weighting -- a genuine weighted least-squares problem.
+    # The weight enters the residual inside the engine
+    # (``Trainer._residuals``: r = sqrt(w) * (y - pred)), so it changes the
+    # Jacobian, J^T W J, the RNC coefficients and the fitted objective; the
+    # metrics / early stopping / checkpoint selection follow automatically
+    # (`monitor="val_wmse"` keeps its contract).
+    weights = _evaluate_weights(weighting_func, V)
+    weights = _normalise_weights_per_split(weights, subset_idx_map)
+
+    # 4.5 engine routing: the RNC-LM engine is a separate, TensorFlow-free path
+    if config.rnc_lm is not None:
+        _run_rnc_engine(
+            config=config,
+            dataset=dataset,
+            fit_x=fit_x,
+            fit_y=fit_y,
+            weights=weights,
+            subset_idx_map=subset_idx_map,
+            workspace=workspace,
+            has_forces=has_forces,
+        )
+
+        return
+
+    # 5. classic LM (TensorFlow): imported here so the RNC path stays JAX-only
+    from cqpes._env import _setup_tensorflow
+
+    _setup_tensorflow(use_gpu=True)
+
+    import tensorflow as tf
+    from tensorflow.keras.callbacks import EarlyStopping  # type: ignore
+    from tensorflow.keras.callbacks import ModelCheckpoint  # type: ignore
+    from tensorflow.keras.callbacks import TensorBoard  # type: ignore
+
+    from cqpes.utils.model import (
+        PhysicalResidualMetric,
+        PIPNNForceModel,
+        build_network,
     )
 
-    # 5. build network
+    # build network
     if has_forces:
         print(f"  [{'NETWORK':^10}] Constructing PIP-NN (forces + energy) with LM Optimizer...")
 
@@ -221,40 +474,18 @@ def run_train(
 
         model = build_network(config, input_dim=X.shape[1])
 
-    # lm optimizer: engine routing by config key
-    #   "lm"     -> upstream tf_levenberg_marquardt package (legacy, verbatim)
-    #   "rnc-lm" -> vendored cqpes.lm fork (trust-ratio + geodesic curvature)
-    if config.rnc_lm is not None:
-        from cqpes import lm  # vendored fork
+    # classic LM only: the upstream package, untouched
+    import tf_levenberg_marquardt as lm
 
-        lm_cfg = config.rnc_lm
-        compile_kwargs = dict(
-            damping_algorithm=lm.damping.DampingAlgorithm(
-                adaptive_scaling=lm_cfg.adaptive_scaling,
-                fletcher=lm_cfg.fletcher,
-            ),
-            solve_method=lm_cfg.solve_method,
-            jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
-            step_control=lm_cfg.step_control,
-            eta_acc=lm_cfg.eta_acc,
-            max_t_retries=lm_cfg.max_t_retries,
-            rnc_order=lm_cfg.rnc_order,
-            fd_h_rel=lm_cfg.fd_h_rel,
-            alpha_ga=lm_cfg.alpha_ga,
-            lambda_min=lm_cfg.lambda_min,
-        )
-    else:
-        import tf_levenberg_marquardt as lm  # upstream package, untouched
-
-        lm_cfg = config.lm
-        compile_kwargs = dict(
-            damping_algorithm=lm.damping.DampingAlgorithm(
-                adaptive_scaling=lm_cfg.adaptive_scaling,
-                fletcher=lm_cfg.fletcher,
-            ),
-            solve_method=lm_cfg.solve_method,
-            jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
-        )
+    lm_cfg = config.lm
+    compile_kwargs = dict(
+        damping_algorithm=lm.damping.DampingAlgorithm(
+            adaptive_scaling=lm_cfg.adaptive_scaling,
+            fletcher=lm_cfg.fletcher,
+        ),
+        solve_method=lm_cfg.solve_method,
+        jacobian_max_num_rows=lm_cfg.jacobian_max_num_rows,
+    )
     print(f"  [{'ENGINE':^10}] {lm.__name__}")
 
     model_wrapper = lm.model.ModelWrapper(model)  # type: ignore
@@ -305,6 +536,16 @@ def run_train(
 
     tensorboard = TensorBoard(log_dir)
 
+    callbacks = [tensorboard, ckpt]
+
+    if config.fit.patience > 0:
+        early_stop = EarlyStopping(
+            monitor="val_wmse",
+            patience=config.fit.patience,
+            restore_best_weights=True,
+        )
+        callbacks.append(early_stop)
+
     # 7. start
     batch_size = (
         len(subset_idx_map["train"])
@@ -331,6 +572,6 @@ def run_train(
             fit_y[subset_idx_map["valid"]],
             weights[subset_idx_map["valid"]],
         ),
-        callbacks=[tensorboard, ckpt],
+        callbacks=callbacks,
         verbose=2,  # type: ignore
     )

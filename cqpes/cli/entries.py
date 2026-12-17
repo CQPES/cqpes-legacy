@@ -44,7 +44,23 @@ def fuzzy_choice(choices):
     return wrapper
 
 
+def _line_buffer_stdout() -> None:
+    """Flush stdout per line, so a redirected run is watchable.
+
+    When stdout is a file (``cqpes train cfg.json > log 2>&1 &``) CPython
+    switches to 8 KiB block buffering: the banner and the first epochs sit in
+    the buffer while the process looks alive but silent.  Line buffering makes
+    every ``print`` reach the log as it happens; on a terminal nothing changes.
+    """
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError, OSError):
+        pass
+
+
 def main() -> None:
+    _line_buffer_stdout()
+
     current_version = get_version()
 
     parser = argparse.ArgumentParser(
@@ -90,7 +106,7 @@ def main() -> None:
     # 2. train
     train_parser = subparsers.add_parser(
         "train",
-        help="Train PIP-NN model via Keras & TensorFlow",
+        help="Train PIP-NN model (classic LM/keras or the JAX RNC engine)",
     )
 
     train_parser.add_argument(
@@ -99,6 +115,24 @@ def main() -> None:
     )
 
     train_parser.add_argument(
+        "-w",
+        "--weighting",
+        default=None,
+        help="Path to custom weighting function (.py)",
+    )
+
+    # 2.5 transfer learning
+    transfer_parser = subparsers.add_parser(
+        "transfer",
+        help="Refine a trained PIP-NN PES by transfer learning",
+    )
+
+    transfer_parser.add_argument(
+        "config",
+        help="Path to transfer.json",
+    )
+
+    transfer_parser.add_argument(
         "-w",
         "--weighting",
         default=None,
@@ -116,6 +150,14 @@ def main() -> None:
         help="Path to the workdir",
     )
 
+    test_parser.add_argument(
+        "-u",
+        "--unit",
+        choices=["eV", "wavenumber"],
+        default="eV",
+        help="Energy unit for plotting: 'eV' or 'wavenumber'(cm^-1)",
+    )
+
     # 4. export
     export_parser = subparsers.add_parser(
         "export",
@@ -130,7 +172,7 @@ def main() -> None:
     export_parser.add_argument(
         "-t",
         "--type",
-        choices=["h5", "potfit", "jaxpip"],
+        choices=["h5", "potfit", "jaxpip", "cpp_header"],
         default="h5",
         help="Export format",
     )
@@ -309,8 +351,10 @@ def main() -> None:
             )
     elif args.command == "train":
         _run_train(args.config, weighting=args.weighting)
+    elif args.command == "transfer":
+        _run_transfer(args.config, weighting=args.weighting)
     elif args.command == "test":
-        _run_test(args.workdir)
+        _run_test(args.workdir, unit=args.unit)
     elif args.command == "export":
         _run_export(
             args.workdir,
@@ -387,6 +431,24 @@ def _run_train(
         sys.exit(1)
 
 
+def _run_transfer(
+    config_path: str,
+    weighting: Optional[str] = None,
+) -> None:
+    from cqpes.pipeline.transfer import run_transfer
+    from cqpes.types.transfer import TransferConfig
+
+    try:
+        print_header("TRANSFER LEARNING")
+
+        config = TransferConfig.from_json(config_path)
+        run_transfer(config, weighting=weighting)
+
+    except Exception as e:
+        print(f"\n[ERROR] Transfer learning failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _run_export(
     workdir_path: str,
     export_type: str,
@@ -403,13 +465,14 @@ def _run_export(
 
 def _run_test(
     workdir_path: str,
+    unit: Literal["eV", "wavenumber"] = "eV"
 ) -> None:
     from cqpes.pipeline.test import run_test
     from cqpes.utils.logger import print_header
 
     try:
         print_header("MODEL EVALUATION")
-        run_test(workdir_path)
+        run_test(workdir_path, unit=unit)
     except Exception as e:
         print(f"\n[ERROR] Evaluation failed: {e}", file=sys.stderr)
         sys.exit(1)

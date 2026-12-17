@@ -60,7 +60,7 @@ class CQPESMSAPot(CQPESBasePot):
                 f"[FATAL] train.json not found in {self.workspace.path}"
             )
 
-        self.config = TrainConfig.from_json(config_path)
+        self.config = TrainConfig.from_json(config_path, strict_rnc=False)
 
         model_path = os.path.join(
             self.workspace.get_subpath("export"),

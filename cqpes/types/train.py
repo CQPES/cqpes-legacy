@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Literal, Type, TypeVar
 
 import numpy as np
 
+from cqpes.rnc.config import RNCConfig
+
 T = TypeVar("T")
 
 
@@ -27,6 +29,7 @@ class FitConfig:
     lr: float = 0.001
     epoch: int = 1000
     batch_size: int = -1  # full batch
+    patience: int = 0 # early stop is banned defaultly
     # relative weight of the force term: MSE(E) + force_weight * MSE(F)
     # ignored when the dataset has no force data
     force_weight: float = 1.0
@@ -44,42 +47,16 @@ class LMConfig:
 
 
 @dataclass
-class RNCLMConfig:
-    """New LM engine ("rnc-lm" key) -- routes to the vendored cqpes.lm fork
-    (trust-ratio step control + geodesic curvature, RNC-LM arXiv:2607.07623).
-    Defaults = validated production configuration (devlog §12/§14).
-    Escape hatches: rnc_order=1 disables the curvature term;
-    lambda_min <= 1e-10 disables the damping floor."""
-
-    adaptive_scaling: bool = True
-    fletcher: bool = False
-    solve_method: Literal["solve", "lstsq"] = "solve"
-    jacobian_max_num_rows: int = 500
-    step_control: Literal["classic", "trust_ratio"] = "trust_ratio"
-    eta_acc: float = 0.1  # acceptance threshold for the trust ratio rho
-    max_t_retries: int = 3  # curve-length backtracking trials before lambda grows
-    # geodesic-acceleration order: 1 = straight-line update,
-    # 2 = adds the second-order correction c2 = G^-1 (-J^T R2) (RNC-LM Eq. 22)
-    rnc_order: int = 2
-    fd_h_rel: float = 1e-5  # relative FD step for R2 (h = fd_h_rel * |theta|/|d1|)
-    # soft geodesic trust gate: cap ||d2/2|| at alpha_ga * ||d1|| (<=0 disables;
-    # 1.0 = no gate). Guards against null-space amplification of c2 at tiny
-    # lambda in sparsely sampled directions (Runge-type overshoot).
-    alpha_ga: float = 0.75
-    lambda_min: float = 1e-8  # floor for the lambda/3 branch (Eq. 40);
-    # validated sweet spot on H3S sweep {1e-10..1e-7} (devlog §14)
-
-
-@dataclass
 class TrainConfig:
     data: str = field(metadata={"must_exist": True})
     workdir: str = field(metadata={"must_not_exist": False})
     network: NetworkConfig = field(default_factory=NetworkConfig)
     fit: FitConfig = field(default_factory=FitConfig)
     lm: LMConfig | None = field(default_factory=LMConfig)
-    # new optimizer engine; mutually exclusive with `lm` at the JSON level
-    # (JSON key: "rnc-lm")
-    rnc_lm: RNCLMConfig | None = None
+    # RNC-LM engine (JSON key "rnc-lm"), mutually exclusive with `lm` at the
+    # JSON level.  Type is `cqpes.rnc.config.RNCConfig`: the schema of the JAX
+    # engine, *not* the legacy TF fields.
+    rnc_lm: RNCConfig | None = None
     split: List[float] = field(default_factory=lambda: [0.9, 0.05, 0.05])
 
     def __post_init__(self) -> None:
@@ -122,7 +99,19 @@ class TrainConfig:
     def from_json(
         cls,
         config_json: str,
+        strict_rnc: bool = True,
     ) -> "TrainConfig":
+        """Load a ``train.json``.
+
+        Args:
+            config_json: path to the JSON file.
+            strict_rnc: how the ``"rnc-lm"`` block is parsed --
+                ``True`` for a hand-written training config (unknown/removed
+                fields are errors), ``False`` when reading a *workspace
+                snapshot* (older ``asdict`` output: unusable fields are dropped
+                with a warning, otherwise every pre-3.0 workspace would become
+                unreadable by ``export``/``test``/``transfer``).
+        """
         if not os.path.exists(config_json):
             raise FileNotFoundError(f"Config file not found: {config_json}")
 
@@ -130,7 +119,10 @@ class TrainConfig:
             d = json.load(f)
 
         lm_raw = d.get("lm")
-        rnc_raw = d.get("rnc-lm")
+        # workspaces written by `backup_artifacts` use the dataclass field
+        # name ("rnc_lm"); hand-written configs follow the documented
+        # "rnc-lm" spelling.  Accept both.
+        rnc_raw = d.get("rnc-lm", d.get("rnc_lm"))
         # empty dicts carry no information: treat them as absent so
         # placeholder keys never trigger the mutual-exclusion error
         if isinstance(lm_raw, dict) and not lm_raw:
@@ -145,7 +137,7 @@ class TrainConfig:
             )
 
         rnc_lm = (
-            RNCLMConfig(**_filter_kwargs(RNCLMConfig, rnc_raw))
+            RNCConfig.from_dict(rnc_raw, strict=strict_rnc)
             if rnc_raw is not None
             else None
         )

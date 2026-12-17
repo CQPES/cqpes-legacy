@@ -11,10 +11,25 @@ from cqpes.types import CQPESData, TrainConfig
 from cqpes.utils.train import find_best_checkpoint
 from cqpes.utils.workspace import ExperimentWorkspace
 
+# 1 eV in cm-1 -- CODATA 2022 (= 219474.63136314112 / 27.211386245981167).
+# Must match the factor used when the training targets are written to eV
+# (cocopes.io.generate_cqpes_input) and the one COCO-infer uses for its Hartree
+# output; the historical value 8065.541 carried a 3.6e-7 relative bias into
+# every reported energy.
+eV_to_wavenumber = 8065.543937349212
+
+_ERR_SCALE = {"eV": 1e3, "wavenumber": eV_to_wavenumber}
+_ENE_SCALE = {"eV": 1.0, "wavenumber": eV_to_wavenumber}
+_ERR_UNIT = {"eV": "meV", "wavenumber": "cm-1"}
+
 
 def run_test(
     workdir_path: str,
+    unit: str = "eV",
 ) -> None:
+    if unit not in _ERR_SCALE:
+        raise ValueError(f"unsupported unit: {unit!r} (choose 'eV' or 'wavenumber')")
+    
     # lazy import
     from cqpes._env import _setup_tensorflow
 
@@ -23,7 +38,6 @@ def run_test(
     # lazy import (must run after _setup_tensorflow so tf.keras resolves
     # to tf_keras; otherwise PIPNNForceModel becomes a Keras-3 model and
     # the checkpoint loader silently skips it)
-    from cqpes import lm  # vendored tf_levenberg_marquardt fork
 
     from cqpes.utils.model import PIPNNForceModel, build_network
 
@@ -32,11 +46,13 @@ def run_test(
     eval_dir = workspace.get_subpath("eval")
 
     # 2. load metadata
+    # workspace snapshot: tolerate fields the current engine dropped
     train_config = TrainConfig.from_json(
         os.path.join(
             workspace.path,
             "train.json",
-        )
+        ),
+        strict_rnc=False,
     )
 
     phys_dict = {
@@ -108,11 +124,16 @@ def run_test(
     else:
         eval_model = model
 
-    # NOTE: the wrapper must mirror the training-time nesting so the
-    # checkpoint variables match by name (strict load)
-    model_wrapper = lm.model.ModelWrapper(eval_model)  # type: ignore
-    model_wrapper.build(input_shape=(1, packed.shape[1] if has_forces else input_dim))
-    model_wrapper.load_weights(best_ckpt_path)
+    # NOTE: the wrapper must mirror the training-time nesting (``model/``) so
+    # the checkpoint variables match by name (strict load); see
+    # cqpes.utils.weights.
+    from cqpes.utils.weights import load_weights_into
+
+    model_wrapper = load_weights_into(
+        eval_model,
+        best_ckpt_path,
+        input_shape=(1, packed.shape[1] if has_forces else input_dim),
+    )
 
     if has_forces:
         out = eval_model(packed, training=False).numpy()
@@ -127,12 +148,12 @@ def run_test(
 
     V_pred = CQPESData.unscale(y, phys_dict["V_min"], phys_dict["V_max"])
 
-    errors_meV = (V_pred - V_true) * 1.0e03
+    errors = (V_pred - V_true) * _ERR_SCALE[unit]
 
-    file_prefix = f"{os.path.basename(workspace.path)}_{label}"
+    file_prefix = f"{os.path.basename(workspace.path)}_{label}_{unit}"
 
-    _export_metrics(V_true, V_pred, subset_idx_map, eval_dir, file_prefix)
-    _plot_diagnostics(V_true, errors_meV, subset_idx_map, eval_dir, file_prefix)
+    _export_metrics(V_true, V_pred, subset_idx_map, eval_dir, file_prefix, unit)
+    _plot_diagnostics(V_true, errors, subset_idx_map, eval_dir, file_prefix, unit)
 
     if has_forces:
         _export_force_metrics(
@@ -150,19 +171,20 @@ def _export_metrics(
     subset_idx_map: Dict[str, np.ndarray],
     output_dir: str,
     file_prefix: str,
+    unit: str,
 ) -> None:
     stats = []
     eval_indices = {**subset_idx_map, "Total": np.arange(len(V_true))}
 
     for name, idx in eval_indices.items():
-        y_t, y_p = V_true[idx] * 1.0e03, V_pred[idx] * 1.0e03
+        y_t, y_p = V_true[idx] * _ERR_SCALE[unit], V_pred[idx] * _ERR_SCALE[unit]
 
         stats.append(
             {
                 "Set": name,
-                "MAE (meV)": mean_absolute_error(y_t, y_p),
-                "RMSE (meV)": np.sqrt(mean_squared_error(y_t, y_p)),
-                "MaxErr (meV)": np.abs(y_t - y_p).max(),
+                f"MAE ({_ERR_UNIT[unit]})": mean_absolute_error(y_t, y_p),
+                f"RMSE ({_ERR_UNIT[unit]})": np.sqrt(mean_squared_error(y_t, y_p)),
+                f"MaxErr ({_ERR_UNIT[unit]})": np.abs(y_t - y_p).max(),
             }
         )
 
@@ -176,10 +198,11 @@ def _export_metrics(
 
 def _plot_error_scatter(
     V_true,
-    errors_meV,
+    errors,
     subset_idx_map: Dict[str, np.ndarray],
     output_dir: str,
     file_prefix: str,
+    unit: str,
 ) -> None:
     plot_path = os.path.join(output_dir, f"{file_prefix}_scatter.png")
 
@@ -192,8 +215,8 @@ def _plot_error_scatter(
 
         for name, idx in subset_idx_map.items():
             ax.scatter(
-                V_true[idx],
-                errors_meV[idx],
+                V_true[idx] * _ENE_SCALE[unit],
+                errors[idx],
                 c=colors[name],
                 alpha=0.5,
                 label=name,
@@ -201,8 +224,12 @@ def _plot_error_scatter(
             )
 
         ax.axhline(0, color="#c0392b", linestyle="--", linewidth=1.5)
-        ax.set_xlabel(r"$\mathrm{Ab \ Initio \ Energy \ (eV)}$")
-        ax.set_ylabel(r"$\mathrm{Error \ (meV)}$")
+        if unit == "eV":
+            ax.set_xlabel(r"$\mathrm{Ab \ Initio \ Energy \ (eV)}$")
+            ax.set_ylabel(r"$\mathrm{Error \ (meV)}$")
+        elif unit == "wavenumber":
+            ax.set_xlabel(r"$\mathrm{Ab \ Initio \ Energy \ (cm^{-1})}$")
+            ax.set_ylabel(r"$\mathrm{Error \ (cm^{-1})}$")
 
         ax.legend(loc="upper right", frameon=True)
 
@@ -213,18 +240,24 @@ def _plot_error_scatter(
 
 
 def _plot_error_dist(
-    errors_meV: np.ndarray,
+    errors: np.ndarray,
     output_dir: str,
     file_prefix: str,
+    unit: str,
 ) -> None:
     plot_path = os.path.join(output_dir, f"{file_prefix}_hist.png")
 
     print(f"  [{'PLOT':^10}] Generating histogram...")
 
-    abs_err = np.abs(errors_meV).flatten()
+    abs_err = np.abs(errors).flatten()
     upper_bound = np.percentile(abs_err, 99.5)
     max_err = np.ceil(upper_bound)
-    bin_width = 0.2 if max_err < 10 else 0.5
+    if unit == "eV":
+        bin_width = 0.2 if max_err < 10 else 0.5
+    elif unit == "wavenumber":
+        n_bins = 40
+        bin_width = max(max_err / n_bins, 1e-6)
+    
     edges = np.arange(0.0, max_err + bin_width, bin_width)
 
     with plt.style.context(["science", "no-latex"]):
@@ -242,8 +275,12 @@ def _plot_error_dist(
             rwidth=0.9,
         )
 
-        ax.set_xlabel("Fitting Error (meV)", fontsize=12, fontweight="bold")
-        ax.set_ylabel("Distribution", fontsize=12, fontweight="bold")
+        if unit == "eV":
+            ax.set_xlabel(r"$\mathrm{Fitting \ Error \ (meV)}$", fontsize=12, fontweight="bold")
+        elif unit == "wavenumber":
+            ax.set_xlabel(r"$\mathrm{Fitting \ Error \ (cm^{-1})}$", fontsize=12, fontweight="bold")
+
+        ax.set_ylabel(r"$\mathrm{Distribution}$", fontsize=12, fontweight="bold")
 
         mae = np.mean(abs_err).item()
 
@@ -368,21 +405,24 @@ def _plot_force_scatter(
 
 def _plot_diagnostics(
     V_true: np.ndarray,
-    errors_meV: np.ndarray,
+    errors: np.ndarray,
     subset_idx_map: Dict[str, np.ndarray],
     output_dir: str,
     file_prefix: str,
+    unit: str
 ) -> None:
     _plot_error_scatter(
         V_true=V_true,
-        errors_meV=errors_meV,
+        errors=errors,
         subset_idx_map=subset_idx_map,
         output_dir=output_dir,
         file_prefix=file_prefix,
+        unit=unit,
     )
 
     _plot_error_dist(
-        errors_meV=errors_meV,
+        errors=errors,
         output_dir=output_dir,
         file_prefix=file_prefix,
+        unit=unit,
     )
