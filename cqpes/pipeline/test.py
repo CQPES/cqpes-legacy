@@ -195,15 +195,22 @@ def _plot_error_dist(
     print(f"  [{'PLOT':^10}] Generating histogram...")
 
     abs_err = np.abs(errors).flatten()
-    upper_bound = np.percentile(abs_err, 99.5)
-    max_err = np.ceil(upper_bound)
+    upper_bound = float(np.percentile(abs_err, 99.5)) if abs_err.size else 0.0
+    max_err = float(np.ceil(upper_bound))
     if unit == "eV":
-        bin_width = 0.2 if max_err < 10 else 0.5
+        bin_width = 0.2 if max_err < 10.0 else 0.5
     elif unit == "wavenumber":
         n_bins = 40
         bin_width = max(max_err / n_bins, 1e-6)
-    
-    edges = np.arange(0.0, max_err + bin_width, bin_width)
+    else:
+        raise ValueError(f"unsupported unit: {unit!r}")
+
+    if max_err <= 0.0:
+        edges = np.array([0.0, bin_width], dtype=np.float64)
+    else:
+        edges = np.arange(0.0, max_err + bin_width, bin_width, dtype=np.float64)
+        if edges.size < 2:
+            edges = np.array([0.0, max_err + bin_width], dtype=np.float64)
 
     with plt.style.context(["science", "no-latex"]):
         fig, ax = plt.subplots(figsize=(7, 5), dpi=300)

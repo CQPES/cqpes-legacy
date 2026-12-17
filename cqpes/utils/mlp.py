@@ -19,6 +19,8 @@ __all__ = [
 
 def _apply_activation(z: np.ndarray, activation: str) -> Tuple[np.ndarray, np.ndarray]:
     """Return ``(h, dh/dz)`` for hidden activation ``activation``."""
+    if activation == "linear":
+        return z, np.ones_like(z)
     if activation == "tanh":
         h = np.tanh(z)
         return h, 1.0 - h * h
@@ -36,7 +38,8 @@ def _apply_activation(z: np.ndarray, activation: str) -> Tuple[np.ndarray, np.nd
         h = z * inv
         return h, inv * inv * inv
     raise ValueError(
-        f"Unsupported activation {activation!r} (expected 'tanh', 'sigmoid', or 'isru')."
+        f"Unsupported activation {activation!r} "
+        "(expected 'linear', 'tanh', 'sigmoid', or 'isru')."
     )
 
 

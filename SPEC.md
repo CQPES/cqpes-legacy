@@ -55,7 +55,7 @@ y = \frac{2\,(V - V_{\min})}{V_{\max} - V_{\min}} - 1, \qquad
 V = V_{\min} + \frac{y + 1}{2}\,(V_{\max} - V_{\min}).
 $$
 
-Zero-span columns (including constant column `p[:, 0] == 1.0`) map safely to `0.0` via `np.nan_to_num`; the network strictly takes `X[:, 1:]` as input.
+Zero-span columns ($p_{\max} = p_{\min}$, including constant column `p[:, 0] == 1.0`) map safely to `0.0` with zero chain-rule derivative ($\mathbf{v}_{p,\text{scale}} = 0$); the network strictly takes `X[:, 1:]` as input.
 
 ---
 
@@ -115,7 +115,7 @@ $$
 - `flat_names()` flattens strictly as `[W0, b0, W1, b1, ...]`, matching Keras `model.get_weights()`.
 - **Xavier / Glorot-Uniform initialization**: $W_i \sim \text{Uniform}[-\text{limit}, +\text{limit}]$ with $\text{limit} = \sqrt{6 / (\text{fan\_in} + \text{fan\_out})}$, $b_i = 0$.
 - **Single transpose boundary**: `cqpes/rnc/io.py` is the sole location performing `W.T` conversion between Keras layout and Equinox / `JaxPIP` `eqx.nn.Linear` (`(out, in)`).
-- **HDF5 compatibility**: `utils/weights.save_arrays` writes standard Keras-2 `model/layers/dense[_k]/vars/{0,1}` (or `model/layers/pipnn_force_model/network/layers/...` when `force_wrapped=True`), guaranteeing full interchangeability between `rnc-lm`, classic `lm`, `test`, `export`, and `transfer`.
+- **HDF5 compatibility**: `utils/weights.save_arrays` writes standard Keras-2 `model/layers/dense[_k]/vars/{0,1}` (or `model/network/layers/dense[_k]/vars/{0,1}` when `force_wrapped=True`), guaranteeing full interchangeability between `rnc-lm`, classic `lm`, `test`, `export`, and `transfer`.
 
 ### 4.2 Streaming Normal Equations and High-Order RNC Recursion (`functional.py`, `geometry.py`)
 

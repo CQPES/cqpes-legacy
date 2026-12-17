@@ -57,6 +57,9 @@ def _activation_grad(activation, h):
     """d(act)/dx recovered from the activation output h itself."""
     name = getattr(activation, "__name__", "")
 
+    if name == "linear":
+        return tf.ones_like(h)
+
     if name == "tanh":
         return 1.0 - h * h
 
@@ -199,7 +202,16 @@ class PIPNNForceModel(tf.keras.Model):
         self.network = network
         self.n_feat = int(network.inputs[0].shape[-1])
         self.n_cart = int(n_cart)
-        self.force_weight = float(force_weight)
+        if isinstance(force_weight, bool):
+            raise ValueError(
+                f"force_weight must be a finite number >= 0, got {force_weight!r}"
+            )
+        w_f = float(force_weight)
+        if not np.isfinite(w_f) or w_f < 0.0:
+            raise ValueError(
+                f"force_weight must be a finite number >= 0, got {force_weight!r}"
+            )
+        self.force_weight = w_f
 
         self.v_p_scale = tf.constant(
             v_p_scale,

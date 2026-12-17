@@ -34,6 +34,18 @@ class FitConfig:
     # ignored when the dataset has no force data
     force_weight: float = 1.0
 
+    def __post_init__(self) -> None:
+        if isinstance(self.force_weight, bool):
+            raise ValueError(
+                f"fit.force_weight must be a finite number >= 0, got {self.force_weight!r}"
+            )
+        w_f = float(self.force_weight)
+        if not np.isfinite(w_f) or w_f < 0.0:
+            raise ValueError(
+                f"fit.force_weight must be a finite number >= 0, got {self.force_weight!r}"
+            )
+        self.force_weight = w_f
+
 
 @dataclass
 class LMConfig:

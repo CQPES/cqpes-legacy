@@ -9,6 +9,7 @@ from cqpes.interface.potential import CQPESBasePot
 from cqpes.pipeline.prepare.msa import v_calc_p
 from cqpes.types.data import CQPESData
 from cqpes.types.train import TrainConfig
+from cqpes.utils.forces import compute_v_p_scale
 from cqpes.utils.mlp import mlp_forward, mlp_forward_and_grad
 from cqpes.utils.msa import load_msa_so
 from cqpes.utils.weights import load_arrays
@@ -43,7 +44,13 @@ class CQPESMSAPot(CQPESBasePot):
 
         self._drdx_buffer = None
 
-        self._V_p_scale = (self.V_max - self.V_min) / (self.p_max - self.p_min)
+        self._V_p_scale = compute_v_p_scale(
+            self.p_min,
+            self.p_max,
+            self.V_min,
+            self.V_max,
+            skip_const=False,
+        )
 
     def _load_physics(
         self,

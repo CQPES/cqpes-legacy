@@ -329,10 +329,11 @@ def _find_eqx_path(root: str) -> Optional[str]:
 #
 # The JAX engine needs the *numbers*, not a Keras model: building one imports
 # TensorFlow, which creates a CUDA context in the middle of a JAX refit.  So
-# every source is read into a flat ``[W0, b0, W1, b1, ...]`` list in Keras'
-# ``get_weights()`` order, and only the classic engine (which *is* TF) puts them
-# back into a model.  The legacy full-model ``*.h5`` is the one source that
-# still needs TensorFlow -- it imports it on demand, with the GPU hidden.
+# every source -- checkpoints, C++ headers, legacy full-model ``*.h5`` (read
+# directly via ``h5py`` in ``cqpes.utils.weights.load_arrays``), and JaxPIP
+# ``*.eqx`` -- is read into a flat ``[W0, b0, W1, b1, ...]`` list in Keras'
+# ``get_weights()`` order without importing TensorFlow, and only the classic
+# ``lm`` engine (which *is* TF) puts them back into a Keras model.
 # --------------------------------------------------------------------------- #
 def _spec_for(parent: _ParentModel):
     from cqpes.rnc.spec import ParamSpec
@@ -1364,10 +1365,11 @@ def run_transfer(
         "model_epoch_0000_val_mse_0.00000e+00.weights.h5",
     )
 
-    # The exported workspace must contain the *bare* model, so that `cqpes
-    # export` can rebuild it with ModelWrapper(network) /
-    # ModelWrapper(PIPNNForceModel) and load by name.  Weights are log-only
-    # again, so there is no sqrt(w) column and the input width is fit_x's own.
+    # Save the wrapped model weights in the standard Keras-2 ``.weights.h5``
+    # layout (``model/layers/...`` or ``model/network/layers/...``) so ``cqpes
+    # export``/``test``/``transfer`` can load them directly via ``h5py``.
+    # Weights are log-only again, so there is no sqrt(w) column and the input
+    # width is fit_x's own.
     save_wrapper = lm_module.model.ModelWrapper(inner)
     save_wrapper.build(input_shape=(None, fit_x.shape[1]))
     save_wrapper.save_weights(ckpt_path)

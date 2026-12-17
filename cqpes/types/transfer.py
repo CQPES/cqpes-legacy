@@ -51,6 +51,7 @@ of ``cqpes.pipeline.transfer``): ``rnc-lm`` fits a weighted least squares,
 """
 
 import json
+import math
 import os
 import warnings
 from dataclasses import dataclass, field, fields
@@ -99,6 +100,18 @@ class TransferOptions:
     # Optional relative weight of a force block (only used when the
     # high-level data contains forces).
     force_weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.force_weight, bool):
+            raise ValueError(
+                f"transfer.force_weight must be a finite number >= 0, got {self.force_weight!r}"
+            )
+        w_f = float(self.force_weight)
+        if not math.isfinite(w_f) or w_f < 0.0:
+            raise ValueError(
+                f"transfer.force_weight must be a finite number >= 0, got {self.force_weight!r}"
+            )
+        self.force_weight = w_f
 
 
 @dataclass

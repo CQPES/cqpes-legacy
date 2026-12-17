@@ -70,8 +70,12 @@ class CQPESData:
         t_min: Union[np.ndarray, float],
         t_max: Union[np.ndarray, float],
     ) -> np.ndarray:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.nan_to_num(2 * (t - t_min) / (t_max - t_min) - 1)
+        t_arr = np.asarray(t, dtype=np.float64)
+        lo = np.asarray(t_min, dtype=np.float64)
+        hi = np.asarray(t_max, dtype=np.float64)
+        span = hi - lo
+        safe_span = np.where(span > 0.0, span, 1.0)
+        return np.where(span > 0.0, 2.0 * (t_arr - lo) / safe_span - 1.0, 0.0)
 
     @staticmethod
     def unscale(

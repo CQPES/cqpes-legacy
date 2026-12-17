@@ -22,14 +22,15 @@ datasets.
 
 Two layers of API:
 
-* :func:`save_arrays` / :func:`load_arrays` -- arrays only, no framework.
-  Used by the RNC engine (JAX), which is why its training loop never imports
-  TensorFlow.
+* :func:`save_arrays` / :func:`save_keras_model_h5` / :func:`load_arrays` --
+  arrays only, no framework.  Used by the RNC engine (JAX), ``cqpes test``,
+  ``cqpes export``, ``CQPESMSAPot``, and ``cqpes transfer`` so none of them
+  ever import TensorFlow.
 * :func:`keras2` / :func:`wrap_model` / :func:`save_weights` /
   :func:`load_weights_into` -- the Keras-object helpers, with TensorFlow
-  imported lazily.  Kept for the paths that genuinely need a ``tf.keras.Model``
-  (``cqpes test``/``export`` with the classic engine, and the
-  ``ModelWrapper`` force models).
+  imported lazily.  Kept only for legacy callers and tests that explicitly work
+  with ``tf.keras.Model`` objects (classic ``lm`` training and Keras roundtrip
+  verification).
 
 Compatibility is pinned by ``tests/test_weights.py`` in both directions: files
 written by Keras load through :func:`load_arrays`, and files written by

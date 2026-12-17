@@ -12,6 +12,7 @@ from cqpes.types import CQPESData, TrainConfig
 from cqpes.types.train import FitConfig
 from cqpes.utils.forces import (
     ForcePacking,
+    _validate_force_weight,
     build_force_packing,
     compute_force_scale,
     compute_v_p_scale,
@@ -395,7 +396,7 @@ def _run_rnc_engine(
         else:
             if dataset.F is None:
                 raise ValueError("has_forces=True requires dataset.F to be present.")
-            force_weight = float(config.fit.force_weight)
+            force_weight = _validate_force_weight(config.fit.force_weight)
             n_cart = int(dataset.F.shape[1] * 3)
             eff_f_scale = compute_force_scale(dataset.F) if f_scale is None else float(f_scale)
             v_p_scale_norm = (
@@ -474,10 +475,11 @@ def run_train(
 
     * ``"lm"``     -- classic LM through the upstream ``tf_levenberg_marquardt``
       package (the TensorFlow path; imported only when this engine is chosen);
-    * ``"rnc-lm"`` -- the JAX RNC-LM engine (``cqpes.rnc``): the fit runs in
-      JAX and **no RNC field is ever handed to the TF code**.  TensorFlow is
-      touched only to serialize the checkpoint (``cqpes.rnc.io`` writes the
-      same ``.weights.h5`` layout the rest of the toolchain reads).
+    * ``"rnc-lm"`` -- the JAX RNC-LM engine (``cqpes.rnc``): completely
+      TensorFlow-free.  The fit runs in JAX, **no RNC field is ever handed to
+      the TF code**, and checkpoints are written directly via ``h5py``
+      (``cqpes.utils.weights.save_arrays``) in the same Keras-2
+      ``.weights.h5`` layout the rest of the toolchain reads.
     """
 
     # 1. create context
@@ -657,15 +659,16 @@ def run_train(
     ]
 
     if has_forces:
-        assert force_packing is not None and force_packing.f_unit is not None
-        f_unit = force_packing.f_unit  # meV/A per scaled unit
+        assert force_packing is not None
+        if force_packing.f_unit is not None:
+            f_unit = force_packing.f_unit  # meV/A per scaled unit
 
-        metrics += [
-            PhysicalResidualMetric((1, None), f_unit, "F_MAE(meV/A)"),
-            PhysicalResidualMetric(
-                (1, None), f_unit, "F_RMSE(meV/A)", reduction="rmse"
-            ),
-        ]
+            metrics += [
+                PhysicalResidualMetric((1, None), f_unit, "F_MAE(meV/A)"),
+                PhysicalResidualMetric(
+                    (1, None), f_unit, "F_RMSE(meV/A)", reduction="rmse"
+                ),
+            ]
 
     model_wrapper.compile(
         optimizer=tf.keras.optimizers.SGD(learning_rate=config.fit.lr),

@@ -36,6 +36,20 @@ class ForcePacking:
     f_unit: Optional[float]
 
 
+def _validate_force_weight(force_weight: float) -> float:
+    """Validate that ``force_weight`` is a finite non-negative number."""
+    if isinstance(force_weight, bool):
+        raise ValueError(
+            f"force_weight must be a finite number >= 0, got {force_weight!r}"
+        )
+    w_f = float(force_weight)
+    if not np.isfinite(w_f) or w_f < 0.0:
+        raise ValueError(
+            f"force_weight must be a finite number >= 0, got {force_weight!r}"
+        )
+    return w_f
+
+
 def compute_force_scale(F: np.ndarray) -> float:
     """RMS magnitude of ab initio forces (eV/A), floored to 1.0 when near zero."""
     f_scale = float(np.sqrt(np.mean(np.square(F))))
@@ -47,17 +61,27 @@ def compute_v_p_scale(
     p_max: np.ndarray,
     V_min: float,
     V_max: float,
+    *,
+    skip_const: bool = True,
 ) -> np.ndarray:
-    """Derivative chain-rule factor ``(V_max - V_min) / (p_max[1:] - p_min[1:])``.
+    """Derivative chain-rule factor ``(V_max - V_min) / (p_max - p_min)``.
 
     Converts ``dy/dX`` (scaled output w.r.t. scaled non-constant PIPs) into
-    ``dV/dp[1:]`` (physical eV per raw PIP unit); the factor of 2 in the
-    ``[-1, 1]`` min-max mapping cancels between ``V`` and ``p``.
+    ``dV/dp`` (physical eV per raw PIP unit); the factor of 2 in the ``[-1, 1]``
+    min-max mapping cancels between ``V`` and ``p``.
+
+    By default (``skip_const=True``), slices ``p_min[1:]`` and ``p_max[1:]`` to
+    skip the leading constant PIP column.  Zero-span columns (``p_max == p_min``)
+    map to constant ``0.0`` under min-max scaling and therefore receive
+    ``v_p_scale = 0.0`` (preventing ``inf * 0 = NaN`` in analytic force
+    contractions).
     """
-    return (float(V_max) - float(V_min)) / (
-        np.asarray(p_max[1:], dtype=np.float64)
-        - np.asarray(p_min[1:], dtype=np.float64)
-    )
+    lo = np.asarray(p_min[1:] if skip_const else p_min, dtype=np.float64)
+    hi = np.asarray(p_max[1:] if skip_const else p_max, dtype=np.float64)
+    span = hi - lo
+    v_span = float(V_max) - float(V_min)
+    safe_span = np.where(span > 0.0, span, 1.0)
+    return np.where(span > 0.0, v_span / safe_span, 0.0)
 
 
 def pack_force_inputs(X_scaled: np.ndarray, dp: np.ndarray) -> np.ndarray:
@@ -79,11 +103,12 @@ def pack_force_targets(
     force_weight: float,
 ) -> np.ndarray:
     """Concatenate scaled energies ``y`` with normalized weighted forces."""
+    w_f = _validate_force_weight(force_weight)
     n_samples = int(y_scaled.shape[0])
     return np.concatenate(
         [
             y_scaled.reshape((n_samples, 1)),
-            np.sqrt(float(force_weight))
+            np.sqrt(w_f)
             * F.reshape((n_samples, -1))
             / float(f_scale),
         ],
@@ -111,7 +136,7 @@ def build_force_packing(
             "Please re-run 'cqpes prepare' with the 'force' entry set."
         )
 
-    w_f = float(force_weight)
+    w_f = _validate_force_weight(force_weight)
     f_scale = compute_force_scale(F)
     n_cart = int(F.shape[1] * 3)
     v_p_scale = compute_v_p_scale(p_min, p_max, V_min, V_max)

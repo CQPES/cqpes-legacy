@@ -84,8 +84,14 @@ class ForceSpec:
             raise ValueError(
                 f"v_p_scale length {len(self.v_p_scale)} != n_feat {self.n_feat}"
             )
-        if float(self.force_weight) < 0.0:
-            raise ValueError(f"force_weight must be >= 0, got {self.force_weight}")
+        if (
+            isinstance(self.force_weight, bool)
+            or not np.isfinite(float(self.force_weight))
+            or float(self.force_weight) < 0.0
+        ):
+            raise ValueError(
+                f"force_weight must be a finite number >= 0, got {self.force_weight!r}"
+            )
 
 
 @dataclass(frozen=True)
