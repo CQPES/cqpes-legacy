@@ -658,3 +658,18 @@ class RNCConfig:
         block = payload.get("rnc-lm", payload.get("rnc_lm"))
 
         return cls.from_dict(block, strict=strict)
+
+    @classmethod
+    def from_file(cls, path: str, strict: bool = True) -> "RNCConfig":
+        """Read a whole ``train.json`` / ``train.toml`` and pick its block."""
+        from ..types.config_io import load_config_dict
+
+        payload = load_config_dict(path)
+        block = payload.get("rnc-lm", payload.get("rnc_lm"))
+
+        return cls.from_dict(block, strict=strict)
+
+    @classmethod
+    def from_toml_file(cls, path: str, strict: bool = True) -> "RNCConfig":
+        """Read a TOML config and pick its ``rnc-lm`` block."""
+        return cls.from_file(path, strict=strict)
