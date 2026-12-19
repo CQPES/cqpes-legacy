@@ -828,7 +828,7 @@ def _run_transfer_rnc(
 
     print(
         f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
-        f"accept={config.rnc_lm.accept})"
+        f"accept={config.rnc_lm.accept}, low_memory={config.rnc_lm.low_memory})"
     )
 
     child_fit = FitConfig(

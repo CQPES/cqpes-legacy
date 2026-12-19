@@ -48,13 +48,39 @@ __all__ = [
     "UNSUPPORTED",
     "CAP_INDEX_NOTE",
     "DEFAULT_GN_TARGET_ROWS",
+    "DEFAULT_LOW_MEMORY_PARAMS",
     "gates_anything",
     "normalise_caps",
     "resolve_gn_chunk",
+    "resolve_low_memory",
 ]
 
 #: target residual rows per Gauss-Newton accumulation chunk when `gn_chunk="auto"`
 DEFAULT_GN_TARGET_ROWS: int = 2048
+
+#: free-parameter threshold at which `low_memory="auto"` enables the staged
+#: donated-buffer compiled RNC-LM path (~2.0 GiB per FP64 (P, P) normal matrix)
+DEFAULT_LOW_MEMORY_PARAMS: int = 16384
+
+
+def resolve_low_memory(
+    low_memory: Union[bool, str],
+    n_free_params: int,
+) -> bool:
+    """Resolve ``low_memory`` (``"auto"`` | ``True`` | ``False``) to a boolean.
+
+    * ``"auto"`` -> ``True`` when ``n_free_params >= DEFAULT_LOW_MEMORY_PARAMS``
+      (16384, where one FP64 normal matrix exceeds 2 GiB);
+    * ``True`` / ``False`` -> used verbatim.
+    """
+    if isinstance(low_memory, bool):
+        return low_memory
+    if isinstance(low_memory, str):
+        if low_memory.strip().lower() == "auto":
+            return int(n_free_params) >= DEFAULT_LOW_MEMORY_PARAMS
+    raise ValueError(
+        f"low_memory must be 'auto', True, or False, got {low_memory!r}"
+    )
 
 
 def resolve_gn_chunk(
@@ -267,6 +293,16 @@ class RNCConfig:
             ``jit=False``.  A positive ``alpha_gn`` or ``fletcher=True``
             switches ``jit`` off automatically (with a warning): the jit path
             cannot do the gating bookkeeping and needs ``D = I``.
+        low_memory: staged donated-buffer compiled execution for large
+            parameter counts (``"auto"`` | ``True`` | ``False``).  ``"auto"``
+            (the default) enables the 4-stage donated pipeline whenever the
+            number of free parameters reaches ``DEFAULT_LOW_MEMORY_PARAMS``
+            (16384), splitting normal-equation accumulation, remainder update,
+            in-place diagonal damping + Cholesky, and RNC back-substitution
+            across donated buffers while passing training arrays as explicit
+            arguments instead of compile-time constants.  ``True`` forces the
+            staged path for any ``solve_kind="normal"`` jitted run; ``False``
+            keeps the single-JIT monolithic direction graph.
         alpha_gn: optional per-order norm cap of ``||c_n|| / n!`` relative to
             ``||c_1||``.  A scalar applies to every order ``n >= 2``; a sequence
             is indexed by ``n - 1`` (entry 0 is a placeholder, 0 disables the
@@ -294,6 +330,7 @@ class RNCConfig:
     gn_scale: Optional[float] = None
     gn_chunk: Optional[Union[int, str]] = "auto"
     jit: bool = True
+    low_memory: Union[bool, str] = "auto"
     alpha_gn: Optional[Tuple[float, ...]] = None
 
     # ------------------------------------------------------------------ #
@@ -375,6 +412,15 @@ class RNCConfig:
             else:
                 object.__setattr__(self, "gn_chunk", int(self.gn_chunk))
 
+        if isinstance(self.low_memory, bool):
+            pass
+        elif isinstance(self.low_memory, str) and self.low_memory.strip().lower() == "auto":
+            object.__setattr__(self, "low_memory", "auto")
+        else:
+            raise ValueError(
+                f"low_memory must be 'auto', True, or False, got {self.low_memory!r}"
+            )
+
         # normalise here (not in `from_dict`) so that direct construction, JSON
         # parsing and snapshots all produce the same table -- and so that a
         # scalar cannot reach the checks below as a non-iterable float
@@ -451,6 +497,7 @@ class RNCConfig:
                 n_residuals_per_sample=n_residuals_per_sample,
             ),
             jit=self.jit,
+            low_memory=self.low_memory,
         )
 
     def to_dict(self) -> Dict[str, Any]:

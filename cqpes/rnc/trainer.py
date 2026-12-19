@@ -51,7 +51,7 @@ import numpy as np
 
 from . import driver as D
 from . import functional as F
-from .config import CAP_INDEX_NOTE, gates_anything
+from .config import CAP_INDEX_NOTE, gates_anything, resolve_low_memory
 from . import geometry as GEOM
 from .controller import Controller
 from .spec import ForceSpec, ParamSpec, Params
@@ -184,6 +184,7 @@ class Trainer:
         n_res = int(self.x.shape[0] * self.y.shape[1])
         self.scale = 1.0 / float(n_res)
         n_free = spec.n_params if self.freeze is None else int((~self.freeze).sum())
+        self.n_free = n_free
 
         # Which branch the damped solve takes:
         #   * "normal"    -- N x N, G = scale*J^T J + lam*D (overdetermined);
@@ -191,6 +192,11 @@ class Trainer:
         #     *minimum-norm* LM step when there are more parameters than
         #     residuals (classic LM's J J^T form, not a Tikhonov solution).
         self.solve_kind = "augmented" if n_res < n_free else "normal"
+        self.low_memory_enabled = bool(
+            self.cfg.jit
+            and self.solve_kind == "normal"
+            and resolve_low_memory(self.cfg.low_memory, n_free)
+        )
 
         if self.solve_kind == "augmented":
             if self.cfg.fletcher:
@@ -447,63 +453,295 @@ class Trainer:
         K = int(self.cfg.order)
         adaptive = self.cfg.adaptive_scaling
         scale = self.scale
-        taylor_fn = self.taylor_fn
+        spec = self.spec
+        force_spec = self.force_spec
         free = self.free_idx
+        has_sw = self.sw is not None
+        dummy_sw = jnp.zeros((1,), dtype=spec.dtype) if not has_sw else self.sw
+
+        def _taylor_with_data(f_, c_list, x, y, sw_in):
+            order = len(c_list) + 1
+            r0, series = F.taylor_residuals(
+                spec.from_flat(f_),
+                spec,
+                x,
+                y,
+                c_list,
+                order,
+                sw_in,
+                force_spec=force_spec,
+            )
+            return r0, tuple(series)
 
         @jax.jit
-        def direction(flat, lam):
-            JJ, rhs, r, J = self.assemble(flat)
-
-            # the stopping criteria of `driver.step` use the full-space rhs
-            rhs_norm = jnp.linalg.norm(rhs)
-
-            if free is not None:
-                rhs = jnp.reshape(rhs, (-1,))[free]
-                JJ = JJ[jnp.ix_(free, free)]
-                J = None if J is None else J[:, free]
-
-            lam_scale = jnp.where(adaptive, jnp.max(jnp.diag(JJ)), jnp.asarray(1.0))
-            lam_eff = lam * lam_scale
-            fac = GEOM.factor_damped(JJ, lam_eff, J=J, scale=scale, fletcher=False)
-
-            res = GEOM.rnc_coefficients(
-                taylor_fn, flat, rhs, K=K, chol=fac, scale=scale, free=free
-            )
-            stacked = jnp.stack(res.c)
-            c1_free = res.c_free[0] if res.c_free else stacked[0]
-
-            # the same values the eager path uses for its decisions; the
-            # finiteness check is on c_1 only, exactly like `driver.step`
-            return (
-                stacked,
-                -(c1_free @ rhs),
-                r,
-                lam_scale,
-                rhs_norm,
-                jnp.all(jnp.isfinite(stacked[0])),
-            )
-
-        @jax.jit
-        def a_priori(flat, stacked):
+        def _a_priori(flat, stacked, x, y, sw):
             """``phi'(0)`` and ``phi''(0)`` of the objective along the curve."""
             c_list = [stacked[i] for i in range(min(2, stacked.shape[0]))]
-            r0, series = taylor_fn(flat, c_list)
+            sw_in = sw if has_sw else None
+            r0, series = _taylor_with_data(flat, c_list, x, y, sw_in)
 
             if len(series) < 2:
                 return jnp.asarray(0.0), jnp.asarray(0.0)
 
             return r0 @ series[0], series[0] @ series[0] + r0 @ series[1]
 
+        def a_priori(flat, stacked):
+            sw_arg = self.sw if has_sw else dummy_sw
+            return _a_priori(flat, stacked, self.x, self.y, sw_arg)
+
         @jax.jit
-        def trial(flat, stacked, t):
+        def _trial(flat, stacked, t, x, y, sw):
             point = flat
 
             for q in range(1, stacked.shape[0] + 1):
                 point = point + t**q / factorial(q) * stacked[q - 1]
 
-            r_t = self.residual_fn(point)
+            sw_in = sw if has_sw else None
+            r_t = jnp.ravel(
+                F.residual(
+                    spec.from_flat(point),
+                    spec,
+                    x,
+                    y,
+                    sw_in,
+                    force_spec=force_spec,
+                )
+            )
 
             return 0.5 * scale * jnp.sum(jnp.square(r_t)), point
+
+        def trial(flat, stacked, t):
+            sw_arg = self.sw if has_sw else dummy_sw
+            return _trial(flat, stacked, t, self.x, self.y, sw_arg)
+
+        if self.low_memory_enabled:
+            # Staged donated-buffer execution for large parameter counts:
+            # splits normal-equation accumulation, remainder update, in-place
+            # 1D diagonal damping + Cholesky, and RNC back-substitution so XLA
+            # never holds 3-4 simultaneous (P, P) copies, and passes (x, y, sw)
+            # explicitly instead of capturing gigabytes of compile-time constants.
+            batch = int(self.x.shape[0])
+            n_params = spec.n_params
+            n_free = self.n_free
+            chunk = self.cfg.gn_chunk
+            sqrt_s = float(np.sqrt(scale))
+            s_val = float(scale)
+
+            def _slice_free_j(J_c: jax.Array) -> jax.Array:
+                return J_c if free is None else J_c[:, free]
+
+            if chunk is None:
+                @jax.jit
+                def _assemble_full(flat, x, y, sw):
+                    params = spec.from_flat(flat)
+                    sw_in = sw if has_sw else None
+                    r_c, J_c = F.residual_grad(
+                        params, spec, x, y, sw_in, force_spec=force_spec
+                    )
+                    r_c = jnp.reshape(r_c, (-1,))
+                    J_s = jnp.asarray(sqrt_s, dtype=spec.dtype) * _slice_free_j(J_c)
+                    s_arr = jnp.asarray(s_val, dtype=spec.dtype)
+                    return J_s.T @ J_s, J_c.T @ (s_arr * r_c), r_c
+            else:
+                chunk_i = int(chunk)
+                n_full = batch // chunk_i
+                rem = batch - n_full * chunk_i
+
+                @jax.jit
+                def _assemble_scan(flat, x, y, sw):
+                    params = spec.from_flat(flat)
+                    JJ0 = jnp.zeros((n_free, n_free), dtype=spec.dtype)
+                    rhs0 = jnp.zeros((n_params,), dtype=spec.dtype)
+                    sqrt_s_arr = jnp.asarray(sqrt_s, dtype=spec.dtype)
+                    s_arr = jnp.asarray(s_val, dtype=spec.dtype)
+                    if n_full > 0:
+                        x_blocks = jnp.reshape(
+                            x[: n_full * chunk_i], (n_full, chunk_i) + x.shape[1:]
+                        )
+                        y_blocks = jnp.reshape(
+                            y[: n_full * chunk_i], (n_full, chunk_i) + y.shape[1:]
+                        )
+                        if has_sw:
+                            sw_blocks = jnp.reshape(
+                                sw[: n_full * chunk_i],
+                                (n_full, chunk_i) + sw.shape[1:],
+                            )
+
+                            def _body(carry, block):
+                                jj, rhs_c = carry
+                                xb, yb, swb = block
+                                r_c, J_c = F.residual_grad(
+                                    params, spec, xb, yb, swb, force_spec=force_spec
+                                )
+                                r_c = jnp.reshape(r_c, (-1,))
+                                J_s = sqrt_s_arr * _slice_free_j(J_c)
+                                return (
+                                    jj + J_s.T @ J_s,
+                                    rhs_c + J_c.T @ (s_arr * r_c),
+                                ), r_c
+
+                            (JJ, rhs), r_scan = jax.lax.scan(
+                                _body, (JJ0, rhs0), (x_blocks, y_blocks, sw_blocks)
+                            )
+                        else:
+
+                            def _body(carry, block):
+                                jj, rhs_c = carry
+                                xb, yb = block
+                                r_c, J_c = F.residual_grad(
+                                    params, spec, xb, yb, None, force_spec=force_spec
+                                )
+                                r_c = jnp.reshape(r_c, (-1,))
+                                J_s = sqrt_s_arr * _slice_free_j(J_c)
+                                return (
+                                    jj + J_s.T @ J_s,
+                                    rhs_c + J_c.T @ (s_arr * r_c),
+                                ), r_c
+
+                            (JJ, rhs), r_scan = jax.lax.scan(
+                                _body, (JJ0, rhs0), (x_blocks, y_blocks)
+                            )
+                        return JJ, rhs, jnp.reshape(r_scan, (-1,))
+                    return JJ0, rhs0, jnp.zeros((0,), dtype=spec.dtype)
+
+                @jax.jit(donate_argnums=(0, 1))
+                def _assemble_rem(JJ, rhs, flat, x, y, sw):
+                    params = spec.from_flat(flat)
+                    xb = x[n_full * chunk_i :]
+                    yb = y[n_full * chunk_i :]
+                    swb = sw[n_full * chunk_i :] if has_sw else None
+                    r_c, J_c = F.residual_grad(
+                        params, spec, xb, yb, swb, force_spec=force_spec
+                    )
+                    r_c = jnp.reshape(r_c, (-1,))
+                    J_s = jnp.asarray(sqrt_s, dtype=spec.dtype) * _slice_free_j(J_c)
+                    s_arr = jnp.asarray(s_val, dtype=spec.dtype)
+                    return JJ + J_s.T @ J_s, rhs + J_c.T @ (s_arr * r_c), r_c
+
+            @jax.jit
+            def _diag_max(JJ):
+                return jnp.max(jnp.diag(JJ))
+
+            @jax.jit(donate_argnums=(0,))
+            def _factor_damped_inplace(JJ, lam_eff):
+                G = GEOM.damped_matrix(JJ, lam_eff, fletcher=False)
+                return GEOM.factor(G)
+
+            @jax.jit
+            def _solve_rnc_stage(L, flat, rhs_full, lam_eff, x, y, sw):
+                rhs_norm = jnp.linalg.norm(rhs_full)
+                rhs_solve = (
+                    jnp.reshape(rhs_full, (-1,))[free]
+                    if free is not None
+                    else rhs_full
+                )
+                fac = GEOM.DampedFactor(
+                    kind="normal", L=L, lam_eff=lam_eff, scale=scale, J=None
+                )
+                sw_in = sw if has_sw else None
+
+                def _taylor_explicit(f_, c_list):
+                    return _taylor_with_data(f_, c_list, x, y, sw_in)
+
+                res = GEOM.rnc_coefficients(
+                    _taylor_explicit,
+                    flat,
+                    rhs_solve,
+                    K=K,
+                    chol=fac,
+                    scale=scale,
+                    free=free,
+                )
+                stacked = jnp.stack(res.c)
+                c1_free = res.c_free[0] if res.c_free else stacked[0]
+                return (
+                    stacked,
+                    -(c1_free @ rhs_solve),
+                    rhs_norm,
+                    jnp.all(jnp.isfinite(stacked[0])),
+                )
+
+            def direction(flat, lam):
+                sw_arg = self.sw if has_sw else dummy_sw
+                if chunk is None:
+                    JJ, rhs_full, r = _assemble_full(flat, self.x, self.y, sw_arg)
+                else:
+                    JJ, rhs_full, r_scan = _assemble_scan(flat, self.x, self.y, sw_arg)
+                    if rem > 0:
+                        JJ, rhs_full, r_rem = _assemble_rem(
+                            JJ, rhs_full, flat, self.x, self.y, sw_arg
+                        )
+                        r = jnp.concatenate([r_scan, r_rem]) if n_full > 0 else r_rem
+                    else:
+                        r = r_scan
+                lam_scale = (
+                    _diag_max(JJ)
+                    if adaptive
+                    else jnp.asarray(1.0, dtype=JJ.dtype)
+                )
+                lam_eff = lam * lam_scale
+                L = _factor_damped_inplace(JJ, lam_eff)
+                stacked, dot, rhs_norm, finite = _solve_rnc_stage(
+                    L, flat, rhs_full, lam_eff, self.x, self.y, sw_arg
+                )
+                stacked.block_until_ready()
+                L.delete()
+                return stacked, dot, r, lam_scale, rhs_norm, finite
+        else:
+            chunk_std = None if self.solve_kind == "augmented" else self.cfg.gn_chunk
+
+            @jax.jit
+            def _direction_std(flat, lam, x, y, sw):
+                sw_in = sw if has_sw else None
+                normal = GEOM.assemble(
+                    spec.from_flat(flat),
+                    spec,
+                    x,
+                    y,
+                    sw_in,
+                    scale=scale,
+                    chunk_size=chunk_std,
+                    force_spec=force_spec,
+                )
+                JJ, rhs, r, J = normal.JJ, normal.rhs, normal.r, normal.J
+
+                # the stopping criteria of `driver.step` use the full-space rhs
+                rhs_norm = jnp.linalg.norm(rhs)
+
+                if free is not None:
+                    rhs = jnp.reshape(rhs, (-1,))[free]
+                    JJ = JJ[jnp.ix_(free, free)]
+                    J = None if J is None else J[:, free]
+
+                lam_scale = jnp.where(
+                    adaptive, jnp.max(jnp.diag(JJ)), jnp.asarray(1.0)
+                )
+                lam_eff = lam * lam_scale
+                fac = GEOM.factor_damped(JJ, lam_eff, J=J, scale=scale, fletcher=False)
+
+                def _taylor_explicit(f_, c_list):
+                    return _taylor_with_data(f_, c_list, x, y, sw_in)
+
+                res = GEOM.rnc_coefficients(
+                    _taylor_explicit, flat, rhs, K=K, chol=fac, scale=scale, free=free
+                )
+                stacked = jnp.stack(res.c)
+                c1_free = res.c_free[0] if res.c_free else stacked[0]
+
+                # the same values the eager path uses for its decisions; the
+                # finiteness check is on c_1 only, exactly like `driver.step`
+                return (
+                    stacked,
+                    -(c1_free @ rhs),
+                    r,
+                    lam_scale,
+                    rhs_norm,
+                    jnp.all(jnp.isfinite(stacked[0])),
+                )
+
+            def direction(flat, lam):
+                sw_arg = self.sw if has_sw else dummy_sw
+                return _direction_std(flat, lam, self.x, self.y, sw_arg)
 
         self._jit_fns = (
             Controller(self.cfg.controller),

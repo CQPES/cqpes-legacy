@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import factorial
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Union
 
 from cqpes._env import _setup_jax
 
@@ -78,6 +78,10 @@ class MinimizeConfig:
     #: sitting on a threshold and hence the ``lambda`` branch.  Use ``False``
     #: for bit-reproducible trajectories.
     jit: bool = False
+    #: staged donated-buffer compiled execution for large parameter counts
+    #: (``"auto"`` | ``True`` | ``False``).  Only ``Trainer`` implements it
+    #: when ``jit=True`` and ``solve_kind="normal"``.
+    low_memory: Union[bool, str] = "auto"
     scale: Optional[float] = None  # None -> 1/M (objective 1/2 mean(r^2))
     alpha_n: Optional[Sequence[float]] = None
     max_iter: int = 200
@@ -92,6 +96,14 @@ class MinimizeConfig:
 
         if self.gn_chunk is not None and int(self.gn_chunk) < 1:
             raise ValueError("gn_chunk must be a positive integer or None")
+        if isinstance(self.low_memory, bool):
+            pass
+        elif isinstance(self.low_memory, str) and self.low_memory.strip().lower() == "auto":
+            object.__setattr__(self, "low_memory", "auto")
+        else:
+            raise ValueError(
+                f"low_memory must be 'auto', True, or False, got {self.low_memory!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -210,11 +222,9 @@ def step(
         JJ_solve = JJ[jnp.ix_(free, free)]
         J_solve = None if J is None else J[:, free]
 
-    D = (
-        jnp.diag(jnp.diag(JJ_solve))
-        if cfg.fletcher
-        else jnp.eye(JJ_solve.shape[0], dtype=JJ_solve.dtype)
-    )
+    # Avoid materializing a dense (P, P) diagonal/identity matrix D:
+    # u_dd = c_1^T D c_1 only needs the 1D diagonal (or ||c_1||^2 when D = I).
+    d_diag = jnp.diag(JJ_solve) if cfg.fletcher else None
     # lambda is dimensionless when adaptively scaled: the regularizer is
     # `lam * max(diag(J^T J)) * D`, which keeps the damping meaningful for
     # residuals of any magnitude (MGH10's y ~ 1e4, Rosenbrock's ~ 1e6).
@@ -269,7 +279,11 @@ def step(
     # c_1 solves G c_1 = -rhs, so sigma = c_1^T G c_1 = -(c_1 . rhs): this holds
     # for both branches, and avoids materializing G in the augmented one.
     sigma = float(-(c1_free @ rhs_solve))
-    u_dd = float(c1_free @ (D @ c1_free))
+    u_dd = float(
+        jnp.sum(d_diag * jnp.square(c1_free))
+        if d_diag is not None
+        else jnp.dot(c1_free, c1_free)
+    )
     c_norm = tuple(float(jnp.linalg.norm(c)) for c in res.c_free or cs)
 
     # ---- 3. curve-length search along the fixed curve ------------------ #

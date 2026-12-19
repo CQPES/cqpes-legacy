@@ -19,7 +19,7 @@ Verify these four items **before** running `cqpes prepare` or `cqpes train`:
    - Separate `.xyz` + `.dat` files default to **Hartree** (`"energy_unit": "Hartree"`). If your `.dat` file is already in eV, set `"energy_unit": "eV"` explicitly in `prepare.json`—otherwise energies are silently multiplied by `27.2114`.
    - Self-describing `.extxyz` (`xyz == energy`, mandatory for force-aided fitting) defaults to **eV** (ASE convention, taken verbatim as $V$).
 3. **Use `activation: "tanh"`**: Always default to `"tanh"` for smooth, physically well-behaved PESs and clean second derivatives; avoid `"isru"` unless reproducing a legacy benchmark.
-4. **RNC-LM safety rules**: Always keep `"adaptive_scaling": true`, `"fletcher": false`, `"accept": "strict"`, `"t_guess": "one"`, `"alpha_gn": null`, and `"gn_chunk": "auto"` (auto-chunks to ~2048 residual rows to avoid GPU/RAM OOM).
+4. **RNC-LM safety rules**: Always keep `"adaptive_scaling": true`, `"fletcher": false`, `"accept": "strict"`, `"t_guess": "one"`, `"alpha_gn": null`, `"gn_chunk": "auto"` (auto-chunks to ~2048 residual rows to avoid GPU/RAM OOM), and `"low_memory": "auto"` (auto-enables the 4-stage donated-buffer pipeline once free parameters reach `16384`, or set `true`/`false` explicitly).
 
 ---
 
@@ -222,7 +222,7 @@ model = PolynomialNeuralNetwork.from_file(
 | :--- | :--- | :--- |
 | Energies off by `27.2114×` after `cqpes prepare` | `.dat` energies were in eV while separate-file mode defaults to `"Hartree"` (or vice versa) | Set `"energy_unit": "eV"` or `"Hartree"` explicitly in `prepare.json` and re-prepare |
 | `ValueError: rnc-lm: field 'fd_h_rel' was removed` (or `solve_method` / `step_control`) | Pre-3.0 `train.json` passed to strict 3.0 `RNCConfig` parser | Remove `fd_h_rel`, `solve_method`, `step_control`; rename `lambda_min` → `lambda_floor`, `jacobian_max_num_rows` → `gn_chunk`, `alpha_ga` → `alpha_gn` |
-| GPU / host OOM during `rnc-lm` | Explicit `"gn_chunk": null` materialized the full `(M, P)` Jacobian | Remove `gn_chunk` (defaults to `"auto"`) or set a smaller integer (e.g., `50` for forces, `1024`–`2048` for energy-only) |
+| GPU / host OOM during `rnc-lm` | Explicit `"gn_chunk": null` materialized `(M, P)`, or a very large parameter count ($P \gtrsim 16\text{k}$–$63\text{k}$) hit XLA multi-copy `(P, P)` buffering | Keep `"gn_chunk": "auto"` (or set e.g. `50` for forces / `128`–`1024` for large `P`) and keep `"low_memory": "auto"` (or set `"low_memory": true` with `XLA_PYTHON_CLIENT_ALLOCATOR=platform`) |
 | `K=2` stalls or degrades badly on a >10 eV reactive PES | `lambda_floor=1e-10` with `rnc_order=2` overshoots along sparse high-energy directions | Use `rnc_order: 3, lambda_floor: 1e-8`, or `rnc_order: 3/4, lambda_floor: 1e-10` with `patience: 40` and `-w` |
 | Validation RMSE bounces upward mid-training on a reactive PES | Sparse ultra-high-energy frames cause late-epoch overfitting | Enable `fit.patience: 30..50` (keep `>= 30` for `K >= 3` warm-up) and/or downweight high energies via `-w` |
 | Acceptance rate collapses (`< 10%`) or training stalls immediately | `fletcher: true` or `adaptive_scaling: false` enabled | Set `"adaptive_scaling": true` and `"fletcher": false` |

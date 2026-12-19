@@ -118,7 +118,7 @@ cqpes train config/train.json [-w weighting.py]
 
 #### Recommended `rnc-lm` Configurations
 
-Keep `activation: "tanh"`, `adaptive_scaling: true`, `fletcher: false`, `accept: "strict"`, `t_guess: "one"`, `alpha_gn: null`, and `gn_chunk: "auto"` (targets 2048 residual rows; `lambda_hard_min` tracks `min(lambda_floor / 100, 1e-10)` automatically):
+Keep `activation: "tanh"`, `adaptive_scaling: true`, `fletcher: false`, `accept: "strict"`, `t_guess: "one"`, `alpha_gn: null`, `gn_chunk: "auto"` (targets 2048 residual rows), and `low_memory: "auto"` (automatically activates staged donated-buffer execution when free parameters `>= 16384`; override with `true`/`false` if needed; `lambda_hard_min` tracks `min(lambda_floor / 100, 1e-10)` automatically):
 
 | PES Regime | `rnc_order` | `lambda_floor` | `patience` | Notes |
 | :--- | :---: | :---: | :---: | :--- |

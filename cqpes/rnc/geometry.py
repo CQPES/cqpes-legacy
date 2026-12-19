@@ -246,10 +246,17 @@ def damped_matrix(
     lam: float,
     fletcher: bool = False,
 ) -> jax.Array:
-    """``G = JJ + lam * D`` with ``D = I`` (default) or ``diag(JJ)`` (Fletcher)."""
-    D = jnp.diag(jnp.diag(JJ)) if fletcher else jnp.eye(JJ.shape[0], dtype=JJ.dtype)
+    """``G = JJ + lam * D`` with ``D = I`` (default) or ``diag(JJ)`` (Fletcher).
 
-    return JJ + lam * D
+    Updates only the 1D diagonal so no dense ``(P, P)`` identity or diagonal
+    matrix is materialized in memory.
+    """
+    idx = jnp.arange(JJ.shape[0])
+    diag_add = (
+        lam * jnp.diag(JJ) if fletcher else jnp.asarray(lam, dtype=JJ.dtype)
+    )
+
+    return JJ.at[idx, idx].add(diag_add)
 
 
 def factor(G: jax.Array) -> jax.Array:
@@ -285,10 +292,10 @@ def factor_damped(
                 "underdetermined (Woodbury) branch; use D = I."
             )
 
-        # (lam/scale) I + J J^T  (M x M)
-        A = jnp.asarray(J) @ jnp.asarray(J).T + (lam_eff / scale) * jnp.eye(
-            J.shape[0], dtype=JJ.dtype
-        )
+        # (lam/scale) I + J J^T  (M x M), adding the damping along the 1D diagonal
+        A = jnp.asarray(J) @ jnp.asarray(J).T
+        idx_m = jnp.arange(A.shape[0])
+        A = A.at[idx_m, idx_m].add(jnp.asarray(lam_eff / scale, dtype=JJ.dtype))
 
         return DampedFactor(
             kind="augmented", L=jnp.linalg.cholesky(A), lam_eff=lam_eff,
@@ -296,10 +303,8 @@ def factor_damped(
         )
 
     return DampedFactor(
-        kind="normal", L=factor(JJ + lam_eff * (
-            jnp.diag(jnp.diag(JJ)) if fletcher
-            else jnp.eye(JJ.shape[0], dtype=JJ.dtype)
-        )),
+        kind="normal",
+        L=factor(damped_matrix(JJ, lam_eff, fletcher=fletcher)),
         lam_eff=lam_eff, scale=scale, J=J,
     )
 

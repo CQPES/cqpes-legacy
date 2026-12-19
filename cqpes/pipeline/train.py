@@ -450,7 +450,7 @@ def _run_rnc_engine(
     print(
         f"  [{'ENGINE':^10}] cqpes.rnc RNC-LM (order={config.rnc_lm.rnc_order}, "
         f"accept={config.rnc_lm.accept}, solve={trainer.solve_kind}, "
-        f"gn_chunk={min_cfg.gn_chunk})"
+        f"gn_chunk={min_cfg.gn_chunk}, low_memory={trainer.low_memory_enabled})"
     )
 
     result = session.run()
