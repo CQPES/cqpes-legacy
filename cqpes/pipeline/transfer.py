@@ -777,6 +777,7 @@ def _run_transfer_rnc(
     has_forces: bool,
     weighting: Optional[str],
     split_seed: Optional[int] = None,
+    source_config: Optional[str] = None,
 ) -> None:
     """Transfer learning with the JAX RNC engine (``"rnc-lm"`` block)."""
     from cqpes.pipeline.train import _warn_ignored_rnc_fit_fields
@@ -848,7 +849,12 @@ def _run_transfer_rnc(
         split=config.split,
         split_seed=split_seed,
     )
-    workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
+    workspace.backup_artifacts(
+        data_out,
+        child_train_config,
+        weighting=weighting,
+        source_config=source_config,
+    )
 
     s_v = (float(dataset.V_max) - float(dataset.V_min)) / 2.0
     n_residuals_per_sample = (1 + force_spec.n_cart) if force_spec is not None else 1
@@ -946,6 +952,7 @@ def _run_transfer_rnc(
 def run_transfer(
     config: TransferConfig,
     weighting: Optional[str] = None,
+    source_config: Optional[str] = None,
 ) -> None:
     from cqpes.pipeline.train import (
         _describe_split_seed,
@@ -1142,6 +1149,7 @@ def run_transfer(
             has_forces=has_forces,
             weighting=weighting,
             split_seed=split_seed,
+            source_config=source_config,
         )
 
         return
@@ -1278,7 +1286,12 @@ def run_transfer(
         split=config.split,
         split_seed=split_seed,
     )
-    workspace.backup_artifacts(data_out, child_train_config, weighting=weighting)
+    workspace.backup_artifacts(
+        data_out,
+        child_train_config,
+        weighting=weighting,
+        source_config=source_config,
+    )
 
     # Weights are defined up to scale; normalise each split to mean 1 so the
     # engine (which normalises per batch) and Keras' metrics agree exactly.

@@ -45,6 +45,7 @@ class ExperimentWorkspace:
         data_dir: str,
         config: TrainConfig,
         weighting: Optional[str] = None,
+        source_config: Optional[str] = None,
     ) -> None:
         exts = ["*.so", "*.json.gz", "*.npy"]
 
@@ -62,6 +63,19 @@ class ExperimentWorkspace:
 
         with open(config_path, "w") as f:
             json.dump(asdict(config), f, indent=4)
+
+        # Keep the user's original input (e.g. train.toml) as provenance,
+        # without changing the canonical ``train.json`` snapshot above.
+        if source_config is not None:
+            source_path = os.path.abspath(source_config)
+
+            if os.path.exists(source_path):
+                ext = os.path.splitext(source_path)[1].lower()
+                suffix = ext if ext in (".json", ".toml") else ""
+                target = os.path.join(self.path, f"source_config{suffix}")
+
+                if os.path.abspath(target) != source_path:
+                    shutil.copy2(source_path, target)
 
     def get_subpath(self, subname: str) -> str:
         full_path = os.path.join(self.path, subname)
