@@ -76,6 +76,8 @@ Prepared CQPESData (data/*.npy: xyz, p [col0=1], V, [force, dp], scalers, [seed.
 
 Try these steps in `examples/CH4` or `examples/CH4-with-forces`.
 
+> **Configuration inputs**: `prepare`, `train`, and `transfer` accept `.json` or `.toml` config files, selected automatically by extension. TOML has no `null`: omit optional keys (`ref_energy`, `energy_unit`, `force`, `seed`, `init_seed`, `alpha_gn`, ...) to use defaults, and write `gn_chunk = "none"` where JSON would use `"gn_chunk": null`. Workspace snapshots remain JSON (`workdir/train.json`); CLI runs also archive the original input as `source_config.toml` / `source_config.json`.
+
 ### 1. Basis & Dataset Preparation
 
 Build or obtain a PIP basis via [`JaxPIP`](https://github.com/CQPES/JaxPIP) / [JaxPIP Basis Library](https://github.com/CQPES/JaxPIP-Basis-Library) (modern XLA backend) or [`PyMSA-Builder`](https://github.com/CQPES/PyMSA-Builder) (legacy MSA-2.0 Fortran wrapper).
@@ -116,6 +118,30 @@ cqpes prepare config/prepare.json --jaxpip MOL_4_1_5.json.gz
 cqpes train config/train.json [-w weighting.py]
 ```
 
+The same configuration as TOML (`config/train.toml`):
+
+```toml
+data = "data"
+workdir = "model"
+split = [0.9, 0.05, 0.05]
+
+[network]
+layers = [20, 60]
+activation = "tanh"
+
+[fit]
+epoch = 500
+patience = 50
+
+[rnc-lm]
+rnc_order = 4
+lambda_floor = 1.0e-10
+```
+
+```bash
+cqpes train config/train.toml [-w weighting.py]
+```
+
 #### Recommended `rnc-lm` Configurations
 
 Keep `activation: "tanh"`, `adaptive_scaling: true`, `fletcher: false`, `accept: "strict"`, `t_guess: "one"`, `alpha_gn: null`, `gn_chunk: "auto"` (targets 2048 residual rows), and `low_memory: "auto"` (automatically activates staged donated-buffer execution when free parameters `>= 16384`; override with `true`/`false` if needed; `lambda_hard_min` tracks `min(lambda_floor / 100, 1e-10)` automatically):
@@ -132,8 +158,9 @@ Keep `activation: "tanh"`, `adaptive_scaling: true`, `fletcher: false`, `accept:
 ### 3. Transfer Learning, Evaluation, Export & Dynamics
 
 ```bash
-# Transfer learning on a prepared high-level dataset (requires explicit "rnc-lm" or "lm" in transfer.json)
+# Transfer learning on a prepared high-level dataset (requires explicit "rnc-lm" or "lm" in transfer.json / transfer.toml)
 cqpes transfer config/transfer.json [-w examples/transfer/weighting.py]
+cqpes transfer config/transfer.toml [-w examples/transfer/weighting.py]
 
 # Evaluate train/valid/test errors and plot diagnostics (eV or wavenumber)
 cqpes test model_20261217_120000/ -u eV
