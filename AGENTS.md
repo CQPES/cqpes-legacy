@@ -9,7 +9,7 @@ For end-user PES fitting workflows when *using* CQPES in external research proje
 | Path | Responsibility |
 | :--- | :--- |
 | `cqpes/_env.py` | Lazy TF (`hidden`/`growth`/`full`, Keras 2 binding, FP64) and JAX (`x64`, `XLA_PYTHON_CLIENT_PREALLOCATE=false`) setup. |
-| `cqpes/types/` | Framework-free config & data schemas: `CQPESData`, `PrepareConfig`, `TrainConfig`, `TransferConfig`. |
+| `cqpes/types/` | Framework-free config & data schemas: `CQPESData`, `PrepareConfig`, `TrainConfig`, `TransferConfig`, plus the JSON/TOML config loader (`config_io.py`). |
 | `cqpes/rnc/` | Pure-JAX RNC-LM engine: `spec.py` (`ParamSpec`, `ForceSpec`), `functional.py` (`vmap` residual/Jacobian/jet), `geometry.py` (`lax.scan` normal equations & RNC recursion), `controller.py`, `driver.py`, `config.py`, `trainer.py`, `io.py`. |
 | `cqpes/pipeline/prepare/` | Dataset packing (`extxyz.py`, `jaxpip.py`, `msa.py`) with `energy_unit`, `dp/dxyz`, and optional `seed.npy`. |
 | `cqpes/pipeline/train.py` | Unified `train` pipeline: dual-seed resolution (`seeds.json`), WLS normalization, force packing, routing between `rnc-lm` and classic TF `lm`. |
@@ -53,6 +53,7 @@ Targeted test runs by subsystem:
 4. **Explicit configuration & backward-compatible snapshots**:
    - Keep `RNCConfig` fields explicit and transparent — **do not** add opaque `"preset"` bundles that obscure active hyperparameters.
    - Hand-written configs use `strict_rnc=True`; workspace snapshots (`test`, `export`, `transfer`) must keep `strict_rnc=False` so pre-3.0 workspaces remain readable.
+   - `prepare` / `train` / `transfer` accept `.json` or `.toml` inputs (extension-dispatched through `cqpes/types/config_io.py`, stdlib `tomllib`); workspace snapshots (`train.json`, `seeds.json`, `transfer_info.json`) remain JSON. TOML has no `null`: omit optional keys; `rnc-lm.gn_chunk = "none"` maps to `None`.
    - Keep `h5py` weight serialization (`cqpes/utils/weights.py`) bit-compatible with Keras 2 for both plain and `force_wrapped` (`PIPNNForceModel`) checkpoints; unwrap `model_wrapper.model` cleanly during `cpp_header` export.
 5. **Reproducible, traceable dual seeds**:
    - `cqpes prepare` must **never** shuffle frame order; `prepare.seed` writes `data/seed.npy` only.

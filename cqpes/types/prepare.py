@@ -4,6 +4,8 @@ import warnings
 from dataclasses import dataclass, field, fields
 from typing import Literal, Optional, Tuple
 
+from .config_io import load_config_dict
+
 
 @dataclass
 class PrepareConfig:
@@ -110,6 +112,18 @@ class PrepareConfig:
         return "eV" if self.use_extxyz else "Hartree"
 
     @classmethod
+    def _from_mapping(
+        cls,
+        config_dict,
+    ) -> "PrepareConfig":
+        valid_keys = {f.name for f in fields(cls)}
+        filtered_kwargs = {
+            k: v for k, v in config_dict.items() if k in valid_keys
+        }
+
+        return cls(**filtered_kwargs)
+
+    @classmethod
     def from_json(
         cls,
         config_json: str,
@@ -120,12 +134,21 @@ class PrepareConfig:
         with open(config_json, "r") as f:
             config_dict = json.load(f)
 
-        valid_keys = {f.name for f in fields(cls)}
-        filtered_kwargs = {
-            k: v for k, v in config_dict.items() if k in valid_keys
-        }
+        return cls._from_mapping(config_dict)
 
-        return cls(**filtered_kwargs)
+    @classmethod
+    def from_toml(
+        cls,
+        config_toml: str,
+    ) -> "PrepareConfig":
+        return cls._from_mapping(load_config_dict(config_toml))
+
+    @classmethod
+    def from_file(
+        cls,
+        config_path: str,
+    ) -> "PrepareConfig":
+        return cls._from_mapping(load_config_dict(config_path))
 
 
 @dataclass(frozen=True)

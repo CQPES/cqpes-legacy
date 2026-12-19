@@ -59,6 +59,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from cqpes.rnc.config import RNCConfig
 
+from .config_io import load_config_dict
 from .train import (
     FitConfig,
     LMConfig,
@@ -199,6 +200,27 @@ class TransferConfig:
         with open(config_json, "r") as f:
             d: Dict[str, Any] = json.load(f)
 
+        return cls._from_mapping(d)
+
+    @classmethod
+    def from_toml(
+        cls,
+        config_toml: str,
+    ) -> "TransferConfig":
+        return cls._from_mapping(load_config_dict(config_toml))
+
+    @classmethod
+    def from_file(
+        cls,
+        config_path: str,
+    ) -> "TransferConfig":
+        return cls._from_mapping(load_config_dict(config_path))
+
+    @classmethod
+    def _from_mapping(
+        cls,
+        d: Dict[str, Any],
+    ) -> "TransferConfig":
         has_lm_key = "lm" in d and d["lm"] is not None
         lm_raw = d.get("lm")
 
