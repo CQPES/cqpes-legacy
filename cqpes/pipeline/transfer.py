@@ -867,6 +867,7 @@ def _run_transfer_rnc(
         patience=config.fit.patience,
         e_unit=s_v * 1e3,
         train_config=child_train_config,
+        save_last=config.fit.save_last,
         freeze=freeze,
         force_spec=force_spec,
         f_unit=f_unit,

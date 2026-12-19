@@ -441,6 +441,7 @@ def _run_rnc_engine(
         patience=config.fit.patience,
         e_unit=e_unit,
         train_config=config,
+        save_last=config.fit.save_last,
         force_spec=force_spec,
         f_unit=f_unit,
         init_seed=init_seed,
@@ -695,6 +696,19 @@ def run_train(
     tensorboard = TensorBoard(log_dir)
 
     callbacks = [tensorboard, ckpt]
+
+    if config.fit.save_last:
+        last_ckpt_path = os.path.join(ckpt_dir, "model_last.weights.h5")
+
+        class _SaveLastWeights(tf.keras.callbacks.Callback):
+            def __init__(self, path: str) -> None:
+                super().__init__()
+                self._path = path
+
+            def on_epoch_end(self, epoch: int, logs=None) -> None:
+                self.model.save_weights(self._path)
+
+        callbacks.append(_SaveLastWeights(last_ckpt_path))
 
     if config.fit.patience > 0:
         early_stop = EarlyStopping(

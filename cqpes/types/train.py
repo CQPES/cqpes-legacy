@@ -33,6 +33,9 @@ class FitConfig:
     # relative weight of the force term: MSE(E) + force_weight * MSE(F)
     # ignored when the dataset has no force data
     force_weight: float = 1.0
+    # optionally also save the final-epoch weights as ckpt/<prefix>_last.weights.h5
+    # (off by default to keep historical best-val_wmse checkpoint behavior unchanged)
+    save_last: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.force_weight, bool):
@@ -45,6 +48,10 @@ class FitConfig:
                 f"fit.force_weight must be a finite number >= 0, got {self.force_weight!r}"
             )
         self.force_weight = w_f
+        if not isinstance(self.save_last, bool):
+            raise ValueError(
+                f"fit.save_last must be a boolean, got {self.save_last!r}"
+            )
 
 
 @dataclass

@@ -179,6 +179,13 @@ def main() -> None:
         help="Export format",
     )
 
+    export_parser.add_argument(
+        "--last",
+        action="store_true",
+        default=False,
+        help="Export final-epoch weights (*_last.weights.h5) instead of best val_wmse",
+    )
+
     # 5. predict
     predict_parser = subparsers.add_parser(
         "predict",
@@ -366,6 +373,7 @@ def main() -> None:
         _run_export(
             args.workdir,
             export_type=args.type,
+            checkpoint="last" if args.last else "best",
         )
     elif args.command == "predict":
         _run_predict(
@@ -459,12 +467,13 @@ def _run_transfer(
 def _run_export(
     workdir_path: str,
     export_type: str,
+    checkpoint: Literal["best", "last"] = "best",
 ) -> None:
     from cqpes.pipeline.export import run_export
 
     try:
         print_header("EXPORTING MODEL")
-        run_export(workdir_path, export_type)  # type: ignore
+        run_export(workdir_path, export_type, checkpoint=checkpoint)  # type: ignore
     except Exception as e:
         print(f"\n[ERROR] Export failed: {e}", file=sys.stderr)
         sys.exit(1)

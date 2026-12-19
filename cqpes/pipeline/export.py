@@ -7,7 +7,7 @@ import h5py
 import numpy as np
 
 from cqpes.types import TrainConfig
-from cqpes.utils.train import find_best_checkpoint
+from cqpes.utils.train import find_best_checkpoint, find_last_checkpoint
 from cqpes.utils.weights import load_arrays, save_keras_model_h5
 from cqpes.utils.workspace import ExperimentWorkspace
 
@@ -349,6 +349,7 @@ def _model2jaxpip(
 def run_export(
     workdir_path: str,
     export_type: Literal["h5", "potfit", "jaxpip", "cpp_header"],
+    checkpoint: Literal["best", "last"] = "best",
 ) -> None:
     # 1. existing workspace
     workspace = ExperimentWorkspace.from_existing(workdir_path)
@@ -387,8 +388,15 @@ def run_export(
         phys_dict[k] = phys_dict[k].item()
 
     # 4. auto detect checkpoint & load weights directly via h5py (TF-free)
-    best_ckpt_path, _ = find_best_checkpoint(workspace.path)
-    arrays = load_arrays(best_ckpt_path)
+    if checkpoint == "last":
+        ckpt_path, ckpt_label = find_last_checkpoint(workspace.path)
+    elif checkpoint == "best":
+        ckpt_path, ckpt_label = find_best_checkpoint(workspace.path)
+    else:
+        raise ValueError(
+            f"checkpoint must be 'best' or 'last', got {checkpoint!r}"
+        )
+    arrays = load_arrays(ckpt_path)
 
     input_dim = len(phys_dict["p_min"]) - 1
     if int(arrays[0].shape[0]) != input_dim:
@@ -472,6 +480,9 @@ def run_export(
                 "feature_dim": input_dim,
                 "hidden_layers": hidden_units,
                 "activation": activation,
+                "checkpoint": checkpoint,
+                "checkpoint_file": os.path.basename(ckpt_path),
+                "checkpoint_label": ckpt_label,
             },
             f,
             indent=4,

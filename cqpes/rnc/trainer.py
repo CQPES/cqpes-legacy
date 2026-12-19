@@ -959,6 +959,7 @@ class SessionResult:
     stopped: str
     workdir: Optional[str] = None
     checkpoints: Tuple[str, ...] = ()
+    last_checkpoint: Optional[str] = None
 
 
 #: the metrics the 2.x Keras ``verbose=2`` line carried, in that order
@@ -1056,6 +1057,7 @@ class TrainingSession:
         e_unit: Optional[float] = None,
         train_config: Optional[Any] = None,
         save_checkpoints: bool = True,
+        save_last: bool = False,
         progress: bool = True,
         ckpt_prefix: str = "model",
         freeze: Optional[np.ndarray] = None,
@@ -1074,6 +1076,7 @@ class TrainingSession:
         self.f_unit = f_unit
         self.init_seed = init_seed
         self.save_checkpoints = bool(save_checkpoints)
+        self.save_last = bool(save_last)
         self.ckpt_prefix = ckpt_prefix
 
         self.train_idx = np.asarray(train_idx, dtype=np.int64)
@@ -1154,6 +1157,14 @@ class TrainingSession:
             "ckpt",
             f"{self.ckpt_prefix}_epoch_{epoch:04d}"
             f"_val_mse_{value:.5e}.weights.h5",
+        )
+
+    def _last_checkpoint_path(self) -> str:
+        assert self.workdir is not None
+        return os.path.join(
+            self.workdir,
+            "ckpt",
+            f"{self.ckpt_prefix}_last.weights.h5",
         )
 
     # ------------------------------------------------------------------ #
@@ -1262,6 +1273,19 @@ class TrainingSession:
             if log_file is not None:
                 log_file.close()
 
+        last_checkpoint: Optional[str] = None
+        if self.workdir is not None and self.save_checkpoints and self.save_last and logs:
+            last_checkpoint = self._last_checkpoint_path()
+            IO.save_keras_checkpoint(
+                {
+                    k: np.asarray(v)
+                    for k, v in self.spec.from_flat(state.flat).items()
+                },
+                self.spec,
+                last_checkpoint,
+                force_wrapped=(self.force_spec is not None),
+            )
+
         # Keras' `restore_best_weights=True`: the returned state is the best one
         if best_epoch != 0 and np.any(np.asarray(best_flat) != np.asarray(state.flat)):
             state = TrainState(
@@ -1280,4 +1304,5 @@ class TrainingSession:
             stopped=stopped,
             workdir=self.workdir,
             checkpoints=tuple(checkpoints),
+            last_checkpoint=last_checkpoint,
         )
