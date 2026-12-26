@@ -469,6 +469,7 @@ def _run_rnc_engine(
 def run_train(
     config: TrainConfig,
     weighting: Optional[str] = None,
+    source_config: Optional[str] = None,
 ) -> None:
     """Train a PIP-NN PES.
 
@@ -510,7 +511,12 @@ def run_train(
     )
 
     # 3. backup (records concrete resolved seeds in workdir/train.json & seeds.json)
-    workspace.backup_artifacts(config.data, resolved_config, weighting=weighting)
+    workspace.backup_artifacts(
+        config.data,
+        resolved_config,
+        weighting=weighting,
+        source_config=source_config,
+    )
     _save_seeds(
         workspace.path,
         split_seed=split_seed,

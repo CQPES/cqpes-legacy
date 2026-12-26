@@ -90,7 +90,7 @@ def main() -> None:
 
     prepare_parser.add_argument(
         "config",
-        help="Path to prepare.json",
+        help="Path to prepare config (.json or .toml)",
     )
 
     backend_group = prepare_parser.add_mutually_exclusive_group(required=True)
@@ -113,7 +113,7 @@ def main() -> None:
 
     train_parser.add_argument(
         "config",
-        help="Path to train.json",
+        help="Path to train config (.json or .toml)",
     )
 
     train_parser.add_argument(
@@ -131,7 +131,7 @@ def main() -> None:
 
     transfer_parser.add_argument(
         "config",
-        help="Path to transfer.json",
+        help="Path to transfer config (.json or .toml)",
     )
 
     transfer_parser.add_argument(
@@ -399,7 +399,7 @@ def _run_prepare_msa(
     try:
         print_header("PREPARING DATASET")
 
-        config = PrepareConfig.from_json(config_path)
+        config = PrepareConfig.from_file(config_path)
         summary = run_prepare_msa(config, msa_path)
 
         summary.log()
@@ -419,7 +419,7 @@ def _run_prepare_jaxpip(
     try:
         print_header("PREPARING DATASET")
 
-        config = PrepareConfig.from_json(config_path)
+        config = PrepareConfig.from_file(config_path)
         summary = run_prepare_jaxpip(config, basis_file)
 
         summary.log()
@@ -438,8 +438,8 @@ def _run_train(
     try:
         print_header("TRAINING PIP-NN")
 
-        config = TrainConfig.from_json(config_path)
-        run_train(config, weighting=weighting)
+        config = TrainConfig.from_file(config_path)
+        run_train(config, weighting=weighting, source_config=config_path)
 
     except Exception as e:
         print(f"\n[ERROR] Training failed: {e}", file=sys.stderr)
@@ -456,8 +456,8 @@ def _run_transfer(
     try:
         print_header("TRANSFER LEARNING")
 
-        config = TransferConfig.from_json(config_path)
-        run_transfer(config, weighting=weighting)
+        config = TransferConfig.from_file(config_path)
+        run_transfer(config, weighting=weighting, source_config=config_path)
 
     except Exception as e:
         print(f"\n[ERROR] Transfer learning failed: {e}", file=sys.stderr)

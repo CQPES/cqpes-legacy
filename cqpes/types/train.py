@@ -7,6 +7,8 @@ import numpy as np
 
 from cqpes.rnc.config import RNCConfig
 
+from .config_io import load_config_dict
+
 T = TypeVar("T")
 
 
@@ -148,6 +150,34 @@ class TrainConfig:
         with open(config_json, "r") as f:
             d = json.load(f)
 
+        return cls._from_mapping(d, strict_rnc=strict_rnc)
+
+    @classmethod
+    def from_toml(
+        cls,
+        config_toml: str,
+        strict_rnc: bool = True,
+    ) -> "TrainConfig":
+        return cls._from_mapping(
+            load_config_dict(config_toml), strict_rnc=strict_rnc
+        )
+
+    @classmethod
+    def from_file(
+        cls,
+        config_path: str,
+        strict_rnc: bool = True,
+    ) -> "TrainConfig":
+        return cls._from_mapping(
+            load_config_dict(config_path), strict_rnc=strict_rnc
+        )
+
+    @classmethod
+    def _from_mapping(
+        cls,
+        d: Dict[str, Any],
+        strict_rnc: bool = True,
+    ) -> "TrainConfig":
         has_lm_key = "lm" in d and d["lm"] is not None
         has_rnc_key = (
             ("rnc-lm" in d and d["rnc-lm"] is not None)

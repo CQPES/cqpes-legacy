@@ -21,6 +21,7 @@ Core architectural principles:
    - Both stacks enforce IEEE-754 `float64` (`jax_enable_x64=True`, `tf.keras.backend.set_floatx("float64")`). PIP features amplified by min-max scaling and analytic gradients degrade catastrophically in `float32` / `TF32`.
 4. **Explicit, Transparent Configuration**:
    - All optimizer parameters in `RNCConfig` are explicit fields (no hidden preset bundles). Hand-written configs are validated strictly (`strict=True`), while historical workspace snapshots are loaded leniently (`strict_rnc=False`) so pre-3.0 workspaces always remain readable by `test`, `export`, and `transfer`.
+   - Hand-written `prepare` / `train` / `transfer` configs may be JSON or TOML (`.json` / `.toml`, dispatched by extension; TOML is read with the Python 3.11 standard-library `tomllib`). Workspace snapshots remain JSON.
 
 ---
 
@@ -159,7 +160,7 @@ Let $\mathbf{r}(\boldsymbol{\theta}) \in \mathbb{R}^M$ be the flattened weighted
 1. **Parent Workspace Contract**: `parent` must be a CQPES workspace containing `train.json`, `alpha.npy`, `ref_energy.npy`, and scaling arrays (`p_min/p_max/V_min/V_max.npy`, falling back to `cpp_header/{pavg,pdel}.inc` or exported `.eqx` scaler). Standalone `export/` directories are rejected.
 2. **Weight Probing Order (`init_from="auto"`)**: `ckpt/*.h5` → `cpp_header/*.inc` → `export/model.h5` → `export/*.eqx`.
 3. **Scaling & Reference Alignment**: High-level data must match parent `N_pip` and `alpha` ($|\Delta\alpha| \le 10^{-8}$). `V` is shifted by `ref_shift = source.ref_energy - parent.ref_energy`; `use_parent_scaling=True` is mandatory whenever any trunk layer remains frozen (`unfreeze_last < n_dense_total`).
-4. **Explicit Optimizer Requirement**: `transfer.json` must specify **exactly one** of `"rnc-lm"` or `"lm"`; parent optimizer settings are never inherited (frozen-trunk linear heads have strongly collinear features and require stronger damping, e.g., `lam0 = lambda_floor = 1e-2`).
+4. **Explicit Optimizer Requirement**: the transfer config (`transfer.json` or `transfer.toml`) must specify **exactly one** of `"rnc-lm"` or `"lm"`; parent optimizer settings are never inherited (frozen-trunk linear heads have strongly collinear features and require stronger damping, e.g., `lam0 = lambda_floor = 1e-2`).
 
 ---
 
@@ -169,12 +170,12 @@ Two independent non-negative integer seeds govern every training run:
 
 | Seed | Scope | Precedence (Highest → Lowest) |
 | :--- | :--- | :--- |
-| **`split_seed`** | `train / valid / test` partition (`sklearn.model_selection.train_test_split`) | `CQPES_TRAIN_SEED` env var → `split_seed` in `train.json` / `transfer.json` → `seed` in `data/seed.npy` (written by `cqpes prepare`) → randomly drawn once per process |
-| **`init_seed`** | Xavier/Glorot-Uniform weight initialization (both JAX `rnc-lm` and TF `lm`) | `CQPES_INIT_SEED` env var → `init_seed` in `train.json` → randomly drawn per run (never pinned by `prepare`, so repeated fits on the same split produce independent ensemble members) |
+| **`split_seed`** | `train / valid / test` partition (`sklearn.model_selection.train_test_split`) | `CQPES_TRAIN_SEED` env var → `split_seed` in `train.json` / `transfer.json` (or equivalent `.toml` input) → `seed` in `data/seed.npy` (written by `cqpes prepare`) → randomly drawn once per process |
+| **`init_seed`** | Xavier/Glorot-Uniform weight initialization (both JAX `rnc-lm` and TF `lm`) | `CQPES_INIT_SEED` env var → `init_seed` in `train.json` (or `train.toml`) → randomly drawn per run (never pinned by `prepare`, so repeated fits on the same split produce independent ensemble members) |
 
 Invariants:
 - `cqpes prepare` **never shuffles** frame order (`xyz`, `p`, `V`, `F`, `dp` stay 1:1 aligned with raw `.xyz` frames); `prepare.seed` only persists `data/seed.npy`.
-- Every `train` and `transfer` run logs both resolved seeds with their provenance and persists them to **`workdir/seeds.json`** (`split_seed`, `split_seed_source`, `init_seed`, `init_seed_source`) as well as the backed-up **`workdir/train.json`** snapshot, guaranteeing 100% traceability for `train_idx.txt`, `valid_idx.txt`, and `test_idx.txt`.
+- Every `train` and `transfer` run logs both resolved seeds with their provenance and persists them to **`workdir/seeds.json`** (`split_seed`, `split_seed_source`, `init_seed`, `init_seed_source`) as well as the backed-up **`workdir/train.json`** snapshot, guaranteeing 100% traceability for `train_idx.txt`, `valid_idx.txt`, and `test_idx.txt`. CLI runs additionally archive the original input file as `source_config.toml` / `source_config.json` without altering the canonical snapshot.
 - Low-level `Trainer.initial_state(params=None, lam=None, init_seed=None)` keeps deterministic fallback `CQPES_INIT_SEED` (default `0`) for unit-test stability when invoked directly outside the CLI pipeline.
 
 ---
@@ -193,12 +194,13 @@ Invariants:
 | `p_min.npy`, `p_max.npy` | Always | `(N_pip,)` `float64` | Feature bounds |
 | `V_min.npy`, `V_max.npy` | Always | scalar `float64` | Energy bounds in $\text{eV}$ |
 | `force.npy`, `dp.npy` | Force-aided | `(N, N_atoms, 3)`, `(N, 3*N_atoms, N_pip)` | Physical forces ($\text{eV}/\text{\AA}$) and $\partial p / \partial \mathbf{R}$ ($\text{\AA}^{-1}$) |
-| `seed.npy` | Optional | scalar `int64` | Dataset-level default `split_seed` from `prepare.json` |
+| `seed.npy` | Optional | scalar `int64` | Dataset-level default `split_seed` from `prepare.json` / `prepare.toml` |
 | `*.json.gz` or `*.so` | Always | Basis artifact | Archived JaxPIP basis or compiled MSA library |
 
 ### 7.2 Training Workspace (`<workdir>_<YYYYMMDD_HHMMSS>/`)
 
-- `train.json` — backed-up `TrainConfig` with concrete resolved `split_seed` and `init_seed`.
+- `train.json` — backed-up `TrainConfig` with concrete resolved `split_seed` and `init_seed` (always JSON, even when training was launched from TOML).
+- `source_config.json` / `source_config.toml` — optional copy of the original CLI input config (provenance only).
 - `seeds.json` — resolved seeds and exact provenance strings (`env:...`, `config:...`, `data:seed.npy`, `drawn`, `parent`).
 - `train_idx.txt`, `valid_idx.txt`, `test_idx.txt` — 0-based frame indices (`%d`), directly matching raw `.xyz` order.
 - `ckpt/<prefix>_epoch_XXXX_val_mse_<val>.weights.h5` — best-checkpoint history (`find_best_checkpoint` selects the latest via natural sort).
@@ -215,12 +217,20 @@ Invariants:
 | `potfit` | `export/weights.txt`, `export/biases.txt` | Fortran dynamics interfaces (Polyrate, VENUS96C, Caracal) |
 | `cpp_header` | `export/{w*,b*,pavg,pdel,vavg,vdel,...}.inc` | C++ inline PES headers (unwraps `PIPNNForceModel` cleanly) |
 
-### 7.4 CLI Subcommands (`cqpes`)
+### 7.4 Configuration Input Formats (`prepare` / `train` / `transfer`)
+
+- `.json` and `.toml` are auto-detected by extension. The JSON object keys and TOML tables are identical (`[network]`, `[fit]`, `[lm]`, `[rnc-lm]` / `[rnc_lm]`, `[transfer]`).
+- TOML has no `null`: omit optional keys (`ref_energy`, `energy_unit`, `force`, `seed`, `split_seed`, `init_seed`, `alpha_gn`, `lambda_hard_min`, `basis`, ...) to use defaults.
+- `rnc-lm.gn_chunk = "none"` (case-insensitive) is normalised to `None` (full-batch Jacobian); omitting `gn_chunk` keeps the default `"auto"`.
+- Workspace snapshots (`train.json`, `seeds.json`, `transfer_info.json`) remain JSON. The CLI copies the original input as `source_config.<ext>` into the workspace.
+- Existing JSON parsing semantics (`strict_rnc`, deprecated aliases, engine selection) are shared unchanged by TOML inputs.
+
+### 7.5 CLI Subcommands (`cqpes`)
 
 `cqpes` enables line-buffered `stdout` on startup so redirected logs flush per epoch:
-- `cqpes prepare <prepare.json> (--msa <lib.so> | --jaxpip <basis.json[.gz]>)`
-- `cqpes train <train.json> [-w <weighting.py>]`
-- `cqpes transfer <transfer.json> [-w <weighting.py>]`
+- `cqpes prepare <prepare.{json,toml}> (--msa <lib.so> | --jaxpip <basis.json[.gz]>)`
+- `cqpes train <train.{json,toml}> [-w <weighting.py>]`
+- `cqpes transfer <transfer.{json,toml}> [-w <weighting.py>]`
 - `cqpes test <workdir> [-u eV|wavenumber]`
 - `cqpes export <workdir> [-t h5|potfit|jaxpip|cpp_header]`
 - `cqpes predict <workdir> <xyz> [--no-forces] [--force-mode analytical|numerical] [-o out.xyz] [--au]`
